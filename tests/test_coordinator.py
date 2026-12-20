@@ -1271,6 +1271,85 @@ class TestPartialTopologyCarryForward:
             await coordinator._async_update_data()
 
 
+NETATMO_CAMERA_MAC = "70:ee:50:12:34:56"
+
+
+def _netatmo_camera(module_type: str = "NOC") -> dict:
+    """A Netatmo camera in the same home: its id is a MAC address too."""
+    return {"id": NETATMO_CAMERA_MAC, "type": module_type, "name": "Garden", "wifi_strength": 40}
+
+
+class TestBridgeSelection:
+    """The bridge is the intercom's, even when a Netatmo camera comes first (#126, #135)."""
+
+    async def test_camera_listed_first_is_not_the_bridge(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """A NOC before the intercom in the topology must not become the bridge."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        coordinator._main_device_id = None
+        _arm_topology(coordinator, {NETATMO_CAMERA_MAC: _netatmo_camera(), **mock_modules_data})
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_voice_only_intercom_after_an_indoor_camera(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """With no external unit, the lock still names the bridge."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        coordinator._main_device_id = None
+        voice_only = {mid: data for mid, data in mock_modules_data.items() if data["type"] != "BNEU"}
+        _arm_topology(coordinator, {NETATMO_CAMERA_MAC: _netatmo_camera("NACamera"), **voice_only})
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_intercom_bridge_without_listed_modules(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """A BTicino bridge that no module names still wins over a Netatmo camera."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        coordinator._main_device_id = None
+        _arm_topology(coordinator, {NETATMO_CAMERA_MAC: _netatmo_camera(), BRIDGE_MAC: mock_modules_data[BRIDGE_MAC]})
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_missing_bridge_is_carried_forward_past_a_camera(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """A partial topology without the bridge keeps it, even with a camera in the home."""
+        coordinator.data = {
+            "homes": {},
+            "modules": {NETATMO_CAMERA_MAC: _netatmo_camera(), **mock_modules_data},
+            "last_event": {},
+            "events_history": {},
+        }
+        coordinator._main_device_id = BRIDGE_MAC
+        _arm_topology(
+            coordinator,
+            {NETATMO_CAMERA_MAC: _netatmo_camera(), EXTERNAL_UNIT_ID: mock_modules_data[EXTERNAL_UNIT_ID]},
+        )
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_home_with_only_a_mac_module_keeps_working(self, coordinator: BticinoIntercomCoordinator) -> None:
+        """Without any intercom module, the first MAC module is still used, as before."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        coordinator._main_device_id = None
+        _arm_topology(coordinator, {NETATMO_CAMERA_MAC: _netatmo_camera()})
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == NETATMO_CAMERA_MAC
+
+
 # =============================================================================
 # Status pushes without a preceding RTC offer (issues #67, #58)
 # =============================================================================

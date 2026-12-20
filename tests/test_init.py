@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pybticino.exceptions import ApiError, AuthError
 from pytest_homeassistant_custom_component.common import (
@@ -22,10 +23,11 @@ from custom_components.bticino_intercom import (
     _next_websocket_retry,
     _refresh_push_connection,
     _wait_for_websocket_listener,
+    async_remove_config_entry_device,
 )
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import EXTERNAL_UNIT_ID, HOME_ID, _setup_integration
+from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_ID, HOME_ID, _setup_integration
 
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
@@ -614,3 +616,33 @@ async def test_deferred_start_websocket_gives_up_if_never_loaded(hass: HomeAssis
         await _deferred_start_websocket(hass, entry, start_fn)
 
     start_fn.assert_not_awaited()
+
+
+async def test_a_device_the_integration_no_longer_serves_can_be_deleted(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """The old bridge device of a home with a Netatmo camera can be deleted (#126).
+
+    Before the fix such a camera could be taken for the bridge, and its device
+    stays behind once the real bridge is picked.
+    """
+    device_reg = dr.async_get(hass)
+    stale = device_reg.async_get_or_create(
+        config_entry_id=mock_setup_entry.entry_id,
+        identifiers={(DOMAIN, "70:ee:50:12:34:56")},
+        model="NOC",
+    )
+
+    assert await async_remove_config_entry_device(hass, mock_setup_entry, stale)
+
+
+async def test_the_bridge_and_its_modules_cannot_be_deleted(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """Devices the integration still serves stay: deleting them would only come back broken."""
+    device_reg = dr.async_get(hass)
+    for module_id in (BRIDGE_MAC, EXTERNAL_UNIT_ID, mock_setup_entry.entry_id):
+        device = device_reg.async_get_or_create(
+            config_entry_id=mock_setup_entry.entry_id, identifiers={(DOMAIN, module_id)}
+        )
+        assert not await async_remove_config_entry_device(hass, mock_setup_entry, device), module_id
