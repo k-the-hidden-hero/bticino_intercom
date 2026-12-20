@@ -47,6 +47,10 @@ from .utils import get_module_subtype
 # After this many consecutive transient API failures, raise UpdateFailed
 # instead of returning stale data, so entities are properly marked unavailable.
 MAX_CONSECUTIVE_TRANSIENT_ERRORS = 3
+# The topology (homes, modules, names) changes only when the installation does,
+# and every poll is a call against Netatmo's per-user rate limit (#134). A
+# reload of the entry always fetches it again.
+TOPOLOGY_REFRESH_INTERVAL = timedelta(hours=1)
 
 # The bridge's module id is its MAC address. A Netatmo camera or sensor in the
 # same home (NACamera, NOC, NDB, NSD...) has a MAC id too, and the topology may
@@ -120,6 +124,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         self._main_device_id = None
         self._last_ws_message_time: datetime | None = None
         self._consecutive_transient_errors = 0
+        self._topology_fetched_at: datetime | None = None
         # Per-module active call sessions for retransmission dedup.
         # {"started": datetime, "last_seen": datetime,
         #  "watchdog": asyncio.Task | None,
@@ -181,7 +186,13 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         modules_data = {}
 
         try:
-            await self.account.async_update_topology()
+            now = datetime.now(UTC)
+            topology_is_fresh = (
+                self._topology_fetched_at is not None and now - self._topology_fetched_at < TOPOLOGY_REFRESH_INTERVAL
+            )
+            if not topology_is_fresh:
+                self._topology_fetched_at = None
+                await self.account.async_update_topology()
             if not self.account.homes:
                 # An empty topology is a degraded cloud response, not a real
                 # "no homes" state (the config entry was created by selecting
@@ -203,6 +214,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 raise UpdateFailed("No homes found for this account (empty topology)")
             if self.home_id not in self.account.homes:
                 raise UpdateFailed(f"Selected home_id {self.home_id} not found in account topology.")
+            if not topology_is_fresh:
+                self._topology_fetched_at = now
 
             selected_home_obj = self.account.homes[self.home_id]
             homes_data[self.home_id] = selected_home_obj.raw_data
