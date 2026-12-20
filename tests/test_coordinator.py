@@ -27,6 +27,7 @@ from custom_components.bticino_intercom.const import (
 )
 from custom_components.bticino_intercom.coordinator import (
     MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+    TOPOLOGY_REFRESH_INTERVAL,
     BticinoIntercomCoordinator,
 )
 
@@ -1129,7 +1130,9 @@ class TestTransientErrorTracking:
         await coordinator._async_update_data()
         assert coordinator._consecutive_transient_errors == 0
 
-        # The next failure degrades gracefully again instead of raising
+        # The next failure degrades gracefully again instead of raising. The
+        # topology is fresh after the success, so make this poll fetch it.
+        coordinator._topology_fetched_at = None
         mock_account.async_update_topology.side_effect = ApiError(500, "Server down")
         result = await coordinator._async_update_data()
         assert result is coordinator.data
@@ -1565,3 +1568,45 @@ class TestStatusPushWithoutRtcOffer:
 
         assert signals == []
         assert [event["module_id"] for event in events] == [DOORLOCK_ID]
+
+
+class TestTopologyRefresh:
+    """The topology barely changes, so it is fetched once an hour, not on every poll (#134)."""
+
+    async def test_polls_within_the_hour_reuse_the_topology(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """Two polls in a row fetch the topology once, and the status and events each time."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        _arm_topology(coordinator, mock_modules_data)
+
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+        assert coordinator.account.async_update_topology.await_count == 1
+        assert coordinator.account.async_get_home_status.await_count == 2
+        assert coordinator.account.async_get_events.await_count == 2
+
+    async def test_the_topology_is_fetched_again_after_an_hour(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        _arm_topology(coordinator, mock_modules_data)
+        await coordinator._async_update_data()
+
+        coordinator._topology_fetched_at -= TOPOLOGY_REFRESH_INTERVAL
+        await coordinator._async_update_data()
+
+        assert coordinator.account.async_update_topology.await_count == 2
+
+    async def test_a_failed_topology_is_fetched_again_on_the_next_poll(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        coordinator.data = {"homes": {}, "modules": dict(mock_modules_data), "last_event": {}, "events_history": {}}
+        _arm_topology(coordinator, mock_modules_data)
+        coordinator.account.async_update_topology.side_effect = [ApiError(500, "Server down"), None]
+
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+        assert coordinator.account.async_update_topology.await_count == 2
