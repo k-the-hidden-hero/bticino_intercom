@@ -6,8 +6,10 @@ BNC1 hardware_version 200 / fw 2.03.11) deliver incoming WebRTC SDP offers
 
 This module:
 1. Registers a native Android FCM token via Google's c2dm/register3 endpoint
-   using the Home + Security app's Firebase identifiers and signing cert SHA-1
-   (WebPush registration causes Google to strip Netatmo's android.data payload).
+   using the Home + Security app's public identifiers (package, signing cert
+   SHA-1, sender id). No Firebase API key: the check-in is Android-type and
+   c2dm/register3 is called without a Firebase Installations token.
+   (WebPush registration causes Google to strip Netatmo's android.data payload.)
 2. Persists the GCM/FCM credentials in HA Store so restarts re-checkin instead
    of registering a new receiver on every boot.
 3. Registers the token with Netatmo via POST /api/addpushcontext (and drops it
@@ -23,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -33,6 +34,8 @@ import aiohttp
 from firebase_messaging import FcmPushClient, FcmPushClientConfig, FcmRegisterConfig
 from firebase_messaging.const import GCM_REGISTER_URL
 from firebase_messaging.fcmregister import FcmRegister
+from firebase_messaging.proto.android_checkin_pb2 import DEVICE_ANDROID_OS, AndroidCheckinProto
+from firebase_messaging.proto.checkin_pb2 import AndroidCheckinRequest
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -40,15 +43,14 @@ from homeassistant.helpers.storage import Store
 from pybticino import AuthHandler
 from pybticino.const import BASE_URL, build_user_agent
 
-from .const import DOMAIN, ENV_FCM_API_KEY, OPT_FCM_API_KEY
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 # Official Home + Security Android app (com.netatmo.camera 4.1.1.3) identifiers.
 # Kept together in one block so updating after an app release is a single edit.
-# The Firebase Android API key (from google-services.json inside com.netatmo.camera)
-# is intentionally not hardcoded in source; configure it via the integration's
-# 'fcm_api_key' option or the BTICINO_FCM_API_KEY environment variable.
+# These are public: the package name, the signing certificate's fingerprint and
+# the sender id. No Firebase API key is used anywhere.
 ANDROID_PACKAGE = "com.netatmo.camera"
 ANDROID_CERT_SHA1 = "CDAF5D982A79B76743546599A87F7C45BAC269D8"
 ANDROID_APP_VERSION_CODE = "4401103"
@@ -68,26 +70,38 @@ FCM_STORAGE_VERSION = 1
 FCM_BACKOFF_INITIAL = 5.0
 FCM_BACKOFF_MAX = 300.0
 FCM_STABLE_SECONDS = 120.0
-FCM_REGISTER_ATTEMPTS = 4
-FCM_REGISTER_RETRY_DELAY = 1.5
+# Right after a fresh check-in c2dm/register3 often answers PHONE_REGISTRATION_ERROR once.
+FCM_REGISTER_ATTEMPTS = 5
+FCM_REGISTER_RETRY_DELAY = 2.0
 
 
-def resolve_fcm_api_key(entry: ConfigEntry) -> str:
-    """Return the configured Firebase Android API key from entry options or environment."""
-    option_val = entry.options.get(OPT_FCM_API_KEY)
-    if isinstance(option_val, str) and option_val.strip():
-        return option_val.strip()
-    return os.environ.get(ENV_FCM_API_KEY, "").strip()
+# firebase-messaging insists on an api_key; nothing on the native Android path reads it.
+FIREBASE_CONFIG = FcmRegisterConfig(
+    project_id=FIREBASE_PROJECT_ID,
+    app_id=FIREBASE_APP_ID,
+    api_key="unused",
+    messaging_sender_id=FIREBASE_MESSAGING_SENDER_ID,
+)
 
 
-def build_firebase_config(api_key: str) -> FcmRegisterConfig:
-    """Build FcmRegisterConfig for com.netatmo.camera using the configured API key."""
-    return FcmRegisterConfig(
-        project_id=FIREBASE_PROJECT_ID,
-        app_id=FIREBASE_APP_ID,
-        api_key=api_key,
-        messaging_sender_id=FIREBASE_MESSAGING_SENDER_ID,
-    )
+class _AndroidCheckinRegister(FcmRegister):
+    """FcmRegister that checks in as an Android device instead of Chrome.
+
+    c2dm/register3 issues a token without a Firebase Installations token only
+    to an Android-type device; a Chrome check-in gets PHONE_REGISTRATION_ERROR.
+    """
+
+    def _get_checkin_payload(self, android_id: int | None = None, security_token: int | None = None) -> Any:
+        checkin = AndroidCheckinProto()
+        checkin.type = DEVICE_ANDROID_OS
+        payload = AndroidCheckinRequest()
+        payload.user_serial_number = 0
+        payload.checkin.CopyFrom(checkin)
+        payload.version = 3
+        if android_id and security_token:
+            payload.id = int(android_id)
+            payload.security_token = int(security_token)
+        return payload
 
 
 class _SafeAndroidFcmClient(FcmPushClient):
@@ -118,41 +132,32 @@ class _SafeAndroidFcmClient(FcmPushClient):
 
 async def _register_android_fcm(
     fcm_http: aiohttp.ClientSession,
-    firebase_config: FcmRegisterConfig,
 ) -> tuple[str, dict[str, Any]]:
-    """Register a native Android FCM token via Google checkin + FIS + c2dm/register3."""
-    reg = FcmRegister(firebase_config, http_client_session=fcm_http)
-    checkin = await reg.gcm_check_in()
+    """Register a native Android FCM token: Android check-in, then c2dm/register3."""
+    checkin = await _AndroidCheckinRegister(FIREBASE_CONFIG, http_client_session=fcm_http).gcm_check_in()
     if not checkin:
         raise RuntimeError("GCM checkin failed")
     android_id = str(checkin["androidId"])
     security_token = str(checkin["securityToken"])
 
-    installation = await reg.fcm_install()
-    if not installation:
-        raise RuntimeError("Firebase installations (FIS) registration failed")
-
     headers = {
         "Authorization": f"AidLogin {android_id}:{security_token}",
         "app": ANDROID_PACKAGE,
-        "X-Goog-Firebase-Installations-Auth": installation["token"],
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": "Android-GCM/1.5",
     }
     body = {
         "app": ANDROID_PACKAGE,
-        "sender": firebase_config.messaging_sender_id,
+        "sender": FIREBASE_MESSAGING_SENDER_ID,
         "device": android_id,
         "cert": ANDROID_CERT_SHA1.lower(),
         "app_ver": ANDROID_APP_VERSION_CODE,
         "X-app_ver_name": ANDROID_APP_VERSION_NAME,
         "gcm_ver": "221808000",
         "X-osv": "33",
-        "X-subtype": firebase_config.messaging_sender_id,
-        "X-gmp_app_id": firebase_config.app_id,
+        "X-subtype": FIREBASE_MESSAGING_SENDER_ID,
+        "X-gmp_app_id": FIREBASE_APP_ID,
         "X-scope": "*",
-        "X-appid": installation["fid"],
-        "X-Goog-Firebase-Installations-Auth": installation["token"],
     }
 
     last_resp = ""
@@ -169,10 +174,7 @@ async def _register_android_fcm(
                     "security_token": security_token,
                     "app_id": ANDROID_PACKAGE,
                 },
-                "fcm": {
-                    "registration": {"token": fcm_token},
-                    "installation": installation,
-                },
+                "fcm": {"registration": {"token": fcm_token}},
             }
             return fcm_token, credentials
         _LOGGER.debug(
@@ -234,23 +236,15 @@ class BticinoFcmReceiver:
         entry: ConfigEntry,
         auth_handler: AuthHandler,
         message_callback: Callable[[dict[str, Any]], Awaitable[None]],
-        *,
-        api_key: str | None = None,
     ) -> None:
         self._hass = hass
         self._entry = entry
         self._auth = auth_handler
         self._message_callback = message_callback
-        self._api_key = (api_key if api_key is not None else resolve_fcm_api_key(entry)).strip()
         self._store = Store(hass, FCM_STORAGE_VERSION, f"{DOMAIN}.fcm.{entry.entry_id}")
         self._credentials: dict[str, Any] | None = None
         self._fcm_token: str | None = None
         self._registered_with_netatmo = False
-
-    @property
-    def enabled(self) -> bool:
-        """Return True when a Firebase Android API key is configured."""
-        return bool(self._api_key)
 
     def _on_fcm_message(self, app_map: dict[str, Any], persistent_id: str, context: Any) -> None:
         push_type = str(app_map.get("push_type") or "")
@@ -298,7 +292,7 @@ class BticinoFcmReceiver:
             name=f"{DOMAIN} FCM push handler - {push_type}",
         )
 
-    async def _ensure_registered(self, firebase_config: FcmRegisterConfig) -> tuple[str, dict[str, Any]]:
+    async def _ensure_registered(self) -> tuple[str, dict[str, Any]]:
         """Check in with saved credentials or register fresh, then call addpushcontext."""
         if self._credentials is None or self._fcm_token is None:
             saved = await self._store.async_load()
@@ -308,7 +302,9 @@ class BticinoFcmReceiver:
 
         async with aiohttp.ClientSession(headers=ANDROID_HEADERS) as fcm_http:
             if self._credentials and self._fcm_token:
-                reg = FcmRegister(firebase_config, credentials=self._credentials, http_client_session=fcm_http)
+                reg = _AndroidCheckinRegister(
+                    FIREBASE_CONFIG, credentials=self._credentials, http_client_session=fcm_http
+                )
                 gcm = self._credentials.get("gcm", {})
                 try:
                     checkin_ok = await reg.gcm_check_in(int(gcm["android_id"]), int(gcm["security_token"]))
@@ -322,7 +318,7 @@ class BticinoFcmReceiver:
 
             if not self._credentials or not self._fcm_token:
                 _LOGGER.info("Registering native Android FCM receiver for %s", self._entry.entry_id)
-                fcm_token, credentials = await _register_android_fcm(fcm_http, firebase_config)
+                fcm_token, credentials = await _register_android_fcm(fcm_http)
                 self._fcm_token = fcm_token
                 self._credentials = credentials
                 self._registered_with_netatmo = False
@@ -347,25 +343,16 @@ class BticinoFcmReceiver:
 
     async def run_forever(self) -> None:
         """Keep the FCM MCS connection alive with exponential backoff."""
-        if not self._api_key:
-            _LOGGER.info(
-                "Native Android FCM receiver disabled: configure '%s' in options or set %s.",
-                OPT_FCM_API_KEY,
-                ENV_FCM_API_KEY,
-            )
-            return
-
-        firebase_config = build_firebase_config(self._api_key)
         backoff = FCM_BACKOFF_INITIAL
         try:
             while self._hass.state != CoreState.stopping and self._hass.is_running:
                 started_at = time.monotonic()
                 client: _SafeAndroidFcmClient | None = None
                 try:
-                    _, credentials = await self._ensure_registered(firebase_config)
+                    _, credentials = await self._ensure_registered()
                     client = _SafeAndroidFcmClient(
                         callback=self._on_fcm_message,
-                        fcm_config=firebase_config,
+                        fcm_config=FIREBASE_CONFIG,
                         credentials=credentials,
                         config=FcmPushClientConfig(abort_on_sequential_error_count=1),
                     )

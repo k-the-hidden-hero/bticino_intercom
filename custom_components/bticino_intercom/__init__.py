@@ -41,8 +41,6 @@ from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from .auth import async_with_auth_retry
 from .const import (
     DOMAIN,
-    ENV_FCM_API_KEY,
-    OPT_FCM_API_KEY,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
     TOKEN_STORAGE_VERSION,
@@ -572,19 +570,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data[WEBSOCKET_TASK_KEY] = connection_task
 
         if not entry_data.get(FCM_TASK_KEY):
-            if fcm_receiver.enabled:
-                fcm_task = hass.async_create_background_task(
-                    fcm_receiver.run_forever(),
-                    name=f"{DOMAIN} FCM Receiver - {entry.entry_id}",
-                )
-                entry_data[FCM_TASK_KEY] = fcm_task
-            else:
-                _LOGGER.info(
-                    "Native Android FCM receiver disabled: configure '%s' in integration options "
-                    "or set %s to enable FCM *-rtc push reception.",
-                    OPT_FCM_API_KEY,
-                    ENV_FCM_API_KEY,
-                )
+            entry_data[FCM_TASK_KEY] = hass.async_create_background_task(
+                fcm_receiver.run_forever(),
+                name=f"{DOMAIN} FCM Receiver - {entry.entry_id}",
+            )
 
     # Schedule the WebSocket start — always deferred to avoid running during setup
     if hass.state == CoreState.running:

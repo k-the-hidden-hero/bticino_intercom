@@ -6,20 +6,18 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
+from firebase_messaging.proto.android_checkin_pb2 import DEVICE_ANDROID_OS
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.bticino_intercom.const import DOMAIN, ENV_FCM_API_KEY, OPT_FCM_API_KEY
+from custom_components.bticino_intercom.const import DOMAIN
 from custom_components.bticino_intercom.fcm import (
-    FIREBASE_APP_ID,
-    FIREBASE_MESSAGING_SENDER_ID,
-    FIREBASE_PROJECT_ID,
+    FIREBASE_CONFIG,
     BticinoFcmReceiver,
+    _AndroidCheckinRegister,
+    _register_android_fcm,
     _SafeAndroidFcmClient,
     async_drop_fcm_registration,
-    build_firebase_config,
-    resolve_fcm_api_key,
 )
 
 
@@ -133,53 +131,51 @@ async def test_async_drop_fcm_registration_drops_context_and_removes_store(
     assert mock_store_cls.call_args.args[2] == f"{DOMAIN}.fcm.{mock_config_entry.entry_id}"
 
 
-def test_resolve_fcm_api_key_prefers_option_over_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Entry option fcm_api_key takes precedence over BTICINO_FCM_API_KEY env var."""
-    monkeypatch.delenv(ENV_FCM_API_KEY, raising=False)
-    empty_entry = MockConfigEntry(domain=DOMAIN, data={})
-    assert resolve_fcm_api_key(empty_entry) == ""
+def test_checkin_is_android_type() -> None:
+    """c2dm/register3 gives a token without a Firebase key only to an Android-type check-in."""
+    register = _AndroidCheckinRegister(FIREBASE_CONFIG, http_client_session=MagicMock())
 
-    monkeypatch.setenv(ENV_FCM_API_KEY, "  env-firebase-key  ")
-    assert resolve_fcm_api_key(empty_entry) == "env-firebase-key"
+    fresh = register._get_checkin_payload()
+    assert fresh.checkin.type == DEVICE_ANDROID_OS
+    assert not fresh.HasField("id")
 
-    opt_entry = MockConfigEntry(domain=DOMAIN, data={}, options={OPT_FCM_API_KEY: "  opt-firebase-key  "})
-    assert resolve_fcm_api_key(opt_entry) == "opt-firebase-key"
-
-    cfg = build_firebase_config("opt-firebase-key")
-    assert cfg.api_key == "opt-firebase-key"
-    assert cfg.project_id == FIREBASE_PROJECT_ID
-    assert cfg.app_id == FIREBASE_APP_ID
-    assert cfg.messaging_sender_id == FIREBASE_MESSAGING_SENDER_ID
+    again = register._get_checkin_payload(1234, 5678)
+    assert again.checkin.type == DEVICE_ANDROID_OS
+    assert (again.id, again.security_token) == (1234, 5678)
 
 
-async def test_fcm_receiver_disabled_without_api_key(
-    hass: HomeAssistant,
-    mock_config_entry: MockConfigEntry,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without an API key in options or env, the receiver stays disabled and exits cleanly."""
-    monkeypatch.delenv(ENV_FCM_API_KEY, raising=False)
+class _FakeResponse:
+    def __init__(self, text: str) -> None:
+        self._text = text
 
-    async def _cb(msg: dict) -> None:
-        pass
+    async def text(self) -> str:
+        return self._text
 
-    receiver = BticinoFcmReceiver(
-        hass=hass,
-        entry=mock_config_entry,
-        auth_handler=MagicMock(),
-        message_callback=_cb,
+    async def __aenter__(self) -> _FakeResponse:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+async def test_register_needs_no_firebase_key_and_retries_a_registration_error() -> None:
+    """No Firebase Installations token is sent, and one PHONE_REGISTRATION_ERROR is retried."""
+    session = MagicMock()
+    session.post = MagicMock(
+        side_effect=[_FakeResponse("Error=PHONE_REGISTRATION_ERROR"), _FakeResponse("token=fcm-token-1")]
     )
-    assert receiver.enabled is False
+    checkin = {"androidId": 111, "securityToken": 222}
+    with (
+        patch.object(_AndroidCheckinRegister, "gcm_check_in", new=AsyncMock(return_value=checkin)),
+        patch("custom_components.bticino_intercom.fcm.asyncio.sleep", new=AsyncMock()),
+    ):
+        token, credentials = await _register_android_fcm(session)
 
-    with patch.object(receiver, "_ensure_registered", new_callable=AsyncMock) as mock_reg:
-        await receiver.run_forever()
-    mock_reg.assert_not_awaited()
-
-    monkeypatch.setenv(ENV_FCM_API_KEY, "env-firebase-key")
-    enabled_receiver = BticinoFcmReceiver(
-        hass=hass,
-        entry=mock_config_entry,
-        auth_handler=MagicMock(),
-        message_callback=_cb,
-    )
-    assert enabled_receiver.enabled is True
+    assert token == "fcm-token-1"
+    assert credentials["gcm"] == {"android_id": "111", "security_token": "222", "app_id": "com.netatmo.camera"}
+    assert credentials["fcm"] == {"registration": {"token": "fcm-token-1"}}
+    assert session.post.call_count == 2
+    sent = session.post.call_args.kwargs
+    assert "X-Goog-Firebase-Installations-Auth" not in sent["headers"]
+    assert not {"X-appid", "X-Goog-Firebase-Installations-Auth"} & set(sent["data"])
+    assert sent["headers"]["Authorization"] == "AidLogin 111:222"
