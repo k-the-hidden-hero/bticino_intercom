@@ -48,6 +48,38 @@ from .utils import get_module_subtype
 # instead of returning stale data, so entities are properly marked unavailable.
 MAX_CONSECUTIVE_TRANSIENT_ERRORS = 3
 
+# The bridge's module id is its MAC address. A Netatmo camera or sensor in the
+# same home (NACamera, NOC, NDB, NSD...) has a MAC id too, and the topology may
+# list it first (#126), so a MAC id alone does not identify the bridge.
+MAC_ADDRESS_PATTERN = re.compile(r"^([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})$")
+NETATMO_MODULE_TYPE_PREFIX = "N"
+
+
+def is_netatmo_module(raw_data: dict[str, Any]) -> bool:
+    """Tell a Netatmo product (camera, sensor) from a BTicino/Legrand one."""
+    module_type = raw_data.get("type")
+    return isinstance(module_type, str) and module_type.startswith(NETATMO_MODULE_TYPE_PREFIX)
+
+
+def _find_intercom_bridge(modules: list[Any]) -> Any | None:
+    """Return the intercom's bridge among a home's modules, or None.
+
+    The bridge is the MAC module that the intercom's own modules (external
+    units, locks, lights) name in their ``bridge`` field. A bridge that no
+    module names, as in a home with nothing but the indoor unit, is the first
+    MAC module that is not a Netatmo product.
+    """
+    mac_modules = [m for m in modules if MAC_ADDRESS_PATTERN.match(m.id)]
+    named_bridges = {(m.raw_data or {}).get("bridge") for m in modules if not is_netatmo_module(m.raw_data or {})}
+    for module_obj in mac_modules:
+        if module_obj.id in named_bridges:
+            return module_obj
+    for module_obj in mac_modules:
+        if not is_netatmo_module(module_obj.raw_data or {}):
+            return module_obj
+    return None
+
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -175,17 +207,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             selected_home_obj = self.account.homes[self.home_id]
             homes_data[self.home_id] = selected_home_obj.raw_data
 
-            # Find the main bridge module by checking if the ID is a MAC address
-            bridge_module = None
-            mac_address_pattern = re.compile(r"^([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})$")
-            # LOOP 1: Populate modules_data based on topology AND find the bridge
             for module_obj in selected_home_obj.modules:
                 modules_data[module_obj.id] = module_obj.raw_data
-                # Check if the module ID matches the MAC address pattern and we haven't found the bridge yet
-                if not bridge_module and mac_address_pattern.match(module_obj.id):
-                    bridge_module = module_obj
-                    _LOGGER.debug("Found bridge module with MAC ID: %s", module_obj.id)
-                    # Do NOT break, continue populating modules_data
+            bridge_module = _find_intercom_bridge(selected_home_obj.modules)
+            if bridge_module is not None:
+                _LOGGER.debug("Found bridge module with MAC ID: %s", bridge_module.id)
 
             # Carry forward modules that were known previously but are absent
             # from THIS topology response. A partial topology (e.g. after a
@@ -204,8 +230,16 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                     modules_data[module_id] = previous_data
                     # If the missing module is the bridge, recover it too so the
                     # update doesn't fail on a transient partial topology.
-                    if bridge_module is None and mac_address_pattern.match(module_id):
+                    if bridge_module is None and MAC_ADDRESS_PATTERN.match(module_id):
                         self._main_device_id = module_id
+
+            if bridge_module is None and self._main_device_id not in modules_data:
+                # No intercom module in this home: keep the old rule, the first
+                # module with a MAC id, so such a setup works as it did before.
+                bridge_module = next(
+                    (m for m in selected_home_obj.modules if MAC_ADDRESS_PATTERN.match(m.id)),
+                    None,
+                )
 
             if not bridge_module and self._main_device_id not in modules_data:
                 # Log the available module types and IDs for debugging

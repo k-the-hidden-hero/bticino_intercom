@@ -31,6 +31,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -44,7 +45,7 @@ from .const import (
     SUBTYPE_EXTERNAL_UNIT,
     TOKEN_STORAGE_VERSION,
 )
-from .coordinator import BticinoIntercomCoordinator
+from .coordinator import BticinoIntercomCoordinator, is_netatmo_module
 from .history import EventHistoryStore, get_history_options
 from .media_source import BticinoHistoryImageView
 from .utils import get_module_subtype
@@ -675,3 +676,25 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await history_store.async_load()
     await history_store.async_clear()
     _LOGGER.debug("Removed stored tokens and history for entry %s", entry.entry_id)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Let the user delete a device the integration no longer serves.
+
+    In a home with a Netatmo camera the camera could be taken for the bridge
+    (#126). Once the real bridge is picked, the camera's device stays behind
+    with the old bridge sensors. The bridge, the intercom's modules and the
+    entry's own device are refused: they would only come back on the next poll.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id) or {}
+    coordinator = entry_data.get(COORDINATOR_KEY)
+    if coordinator is None:
+        return False
+    modules = (coordinator.data or {}).get("modules", {})
+    served = {coordinator.main_device_id, config_entry.entry_id} | {
+        module_id for module_id, raw in modules.items() if not is_netatmo_module(raw or {})
+    }
+    device_ids = {identifier for domain, identifier in device_entry.identifiers if domain == DOMAIN}
+    return not device_ids & served
