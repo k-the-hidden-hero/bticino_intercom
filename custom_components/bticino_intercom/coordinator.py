@@ -38,6 +38,7 @@ from .const import (
     OPT_HISTORY_RETENTION_DAYS,
     SIGNAL_CALL_RECEIVED,
     STATUS_PUSH_DEDUP_WINDOW,
+    SUBTYPE_DOORLOCK,
     SUBTYPE_EXTERNAL_UNIT,
     UPDATE_INTERVAL,
 )
@@ -203,8 +204,13 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Return the active call state, or None if no call is in progress."""
         return self._active_call
 
-    def clear_active_call(self, session_id: str | None = None) -> None:
-        """Clear active_call state when a local WebRTC call ends or times out."""
+    def clear_active_call(self, session_id: str | None = None, *, end_reason: str | None = None) -> None:
+        """Clear active_call state when a local WebRTC call ends or times out.
+
+        The session is marked closed, so the device's own terminate that follows
+        is dropped as a copy. A caller that ends the call itself passes
+        ``end_reason`` so the ``end`` event still fires once.
+        """
         if not self._active_call:
             return
         active_sid = self._active_call.get("session_id")
@@ -216,6 +222,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         if active_mid:
             self._end_call_session(active_mid, reason="closed")
         self._active_call = None
+        if end_reason:
+            self._fire_call_event("end", active_mid, reason=end_reason)
 
     def get_secondary_call_gateway(self) -> tuple[str, str] | None:
         """Return (gateway_id, source_module_id) if an unlisted secondary entrance is active.
@@ -233,6 +241,17 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         source_mid = active.get("source_module_id")
         entity_mid = active.get("module_id")
         if not source_mid or not entity_mid or source_mid == entity_mid:
+            return None
+        # The gateway opens the calling entrance only while a media session is
+        # up (#57), and with several locks we cannot tell which one the user
+        # meant for the unlisted door: only redirect an answered call in a home
+        # with a single door lock.
+        if entity_mid not in self._answered_modules:
+            return None
+        door_locks = [
+            mid for mid, raw in self.data.get("modules", {}).items() if get_module_subtype(raw) == SUBTYPE_DOORLOCK
+        ]
+        if len(door_locks) != 1:
             return None
         created_at = active.get("created_at")
         if isinstance(created_at, datetime):
@@ -1153,7 +1172,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                         idle,
                     )
                     async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
-                    self.clear_active_call(session.get("session_id"))
+                    # active_call stays: the ring lasts ~26-30 s, longer than this
+                    # window, and opening the camera must still answer it.
                     self._end_call_session(module_id, reason="inactivity")
                     return
                 if total >= CALL_SESSION_MAX_DURATION:

@@ -294,6 +294,8 @@ async def test_lock_unlock_uses_gateway_session_unlock_for_secondary_entrance(
         "module_id": "d9a63b-a06f-2ef633a2f733",
         "source_module_id": "d9a63b-a16f-unlisted",
     }
+    # The gateway opens the calling door only once the call is answered (#57).
+    coordinator.mark_call_answered("d9a63b-a06f-2ef633a2f733")
 
     await hass.services.async_call(
         LOCK_DOMAIN,

@@ -72,6 +72,8 @@ FCM_BACKOFF_MAX = 300.0
 FCM_STABLE_SECONDS = 120.0
 # Right after a fresh check-in c2dm/register3 often answers PHONE_REGISTRATION_ERROR once.
 FCM_REGISTER_ATTEMPTS = 5
+# FCM queues pushes while the receiver is offline; an older offer is a call that is over.
+FCM_STALE_OFFER_SECONDS = 30
 FCM_REGISTER_RETRY_DELAY = 2.0
 
 
@@ -119,6 +121,11 @@ class _SafeAndroidFcmClient(FcmPushClient):
     def _handle_data_message(self, msg: Any) -> None:
         app_map = {x.key: x.value for x in msg.app_data}
         if app_map.get("message_type") == "deleted_messages":
+            return
+        sent_ms = getattr(msg, "sent", 0) or 0
+        age = time.time() - sent_ms / 1000
+        if sent_ms and age > FCM_STALE_OFFER_SECONDS and str(app_map.get("push_type", "")).endswith("-rtc"):
+            _LOGGER.debug("Dropping FCM %s queued %.0fs ago", app_map.get("push_type"), age)
             return
         try:
             self.callback(app_map, msg.persistent_id, self.callback_context)
@@ -216,7 +223,7 @@ async def async_drop_fcm_registration(
         payload = {
             "credentials": json.dumps({"device_token": fcm_token}),
             "type": "Android",
-            "app_version": ANDROID_APP_VERSION_NAME,
+            "app_version": ANDROID_APP_VERSION_CODE,
             "app_type": "app_camera",
         }
         try:
@@ -311,7 +318,9 @@ class BticinoFcmReceiver:
                 except Exception as err:
                     _LOGGER.debug("Stored FCM checkin failed (%s); re-registering", err)
                     checkin_ok = None
-                if not checkin_ok:
+                # When Google refuses the stored device, firebase-messaging checks
+                # in again as a new one: its ids would not match our token.
+                if not checkin_ok or str(checkin_ok.get("androidId")) != str(gcm.get("android_id")):
                     self._credentials = None
                     self._fcm_token = None
                     self._registered_with_netatmo = False

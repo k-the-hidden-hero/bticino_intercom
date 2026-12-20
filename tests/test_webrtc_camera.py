@@ -181,6 +181,56 @@ async def test_answering_marks_the_call_answered(
     mark_call_answered.assert_called_once_with(camera._module_id)
 
 
+def _ring_with_live_view(hass, entry):
+    camera = _get_webrtc_camera(hass, entry)
+    camera._signaling_session_id = "sig-live"
+    camera.coordinator._active_call = {
+        "session_id": "sess_incoming",
+        "tag_id": "tag123",
+        "device_id": BRIDGE_MAC,
+        "module_id": camera._module_id,
+        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
+    }
+    signaling = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
+    signaling.send_offer = AsyncMock(return_value="sess_new")
+    signaling._is_connected = True
+    signaling.is_connected = True
+    return camera, signaling
+
+
+async def test_answering_frees_the_live_view_peer_slot(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A live view open when the ring came is terminated before the call is answered."""
+    camera, signaling = _ring_with_live_view(hass, mock_setup_entry)
+    signaling.send_answer = AsyncMock()
+
+    with patch.object(camera, "_terminate", new=AsyncMock()) as terminate:
+        await camera.async_handle_async_webrtc_offer(
+            "v=0\r\no=- 9 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n", "test_session", [].append
+        )
+
+    terminate.assert_awaited_once_with("sig-live")
+    assert camera._signaling_session_id == "sess_incoming"
+
+
+async def test_a_failed_answer_still_owns_the_call_session(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """If the answer fails after the device may have taken it, the close can still terminate it."""
+    camera, signaling = _ring_with_live_view(hass, mock_setup_entry)
+    signaling.send_answer = AsyncMock(side_effect=TimeoutError)
+
+    with patch.object(camera, "_terminate", new=AsyncMock()):
+        await camera.async_handle_async_webrtc_offer(
+            "v=0\r\no=- 9 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n", "test_session", [].append
+        )
+
+    assert camera._signaling_session_id == "sess_incoming"
+
+
 async def test_answer_mode_only_for_matching_module(
     hass: HomeAssistant,
     mock_setup_entry: MockConfigEntry,

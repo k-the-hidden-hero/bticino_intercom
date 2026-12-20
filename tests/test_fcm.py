@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -179,3 +180,53 @@ async def test_register_needs_no_firebase_key_and_retries_a_registration_error()
     assert "X-Goog-Firebase-Installations-Auth" not in sent["headers"]
     assert not {"X-appid", "X-Goog-Firebase-Installations-Auth"} & set(sent["data"])
     assert sent["headers"]["Authorization"] == "AidLogin 111:222"
+
+
+def test_queued_offer_from_before_a_restart_is_dropped() -> None:
+    """FCM delivers pushes queued while HA was down; an old offer is a call that is over."""
+    received: list = []
+    client = _SafeAndroidFcmClient.__new__(_SafeAndroidFcmClient)
+    client.callback = lambda app_map, pid, ctx: received.append(app_map)
+    client.callback_context = None
+
+    def _msg(age_s: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            app_data=[SimpleNamespace(key="push_type", value="BNC1-rtc")],
+            persistent_id="pid",
+            sent=int((time.time() - age_s) * 1000),
+        )
+
+    client._handle_data_message(_msg(120))
+    assert received == []
+    client._handle_data_message(_msg(1))
+    assert received == [{"push_type": "BNC1-rtc"}]
+
+
+async def test_a_refused_stored_device_registers_again(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Google answers a refused check-in with a new device; the old token is then useless."""
+    receiver = BticinoFcmReceiver(hass, mock_config_entry, MagicMock(), AsyncMock())
+    receiver._credentials = {"gcm": {"android_id": "111", "security_token": "222"}, "fcm": {}}
+    receiver._fcm_token = "old-token"
+    new_creds = {"gcm": {"android_id": "333", "security_token": "444"}, "fcm": {}}
+    with (
+        patch.object(
+            _AndroidCheckinRegister,
+            "gcm_check_in",
+            new=AsyncMock(return_value={"androidId": 333, "securityToken": 444}),
+        ),
+        patch(
+            "custom_components.bticino_intercom.fcm._register_android_fcm",
+            new=AsyncMock(return_value=("new-token", new_creds)),
+        ) as register,
+        patch("custom_components.bticino_intercom.fcm._post_netatmo_push", new=AsyncMock()) as post,
+        patch.object(receiver._store, "async_save", new=AsyncMock()) as save,
+    ):
+        token, _ = await receiver._ensure_registered()
+
+    register.assert_awaited_once()
+    assert token == "new-token"
+    save.assert_awaited_once_with({"fcm_token": "new-token", "credentials": new_creds})
+    assert json.loads(post.call_args.args[3]["credentials"]) == {"device_token": "new-token"}

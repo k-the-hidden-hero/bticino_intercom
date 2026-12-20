@@ -985,6 +985,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     call_session,
                     device_id,
                 )
+                await self._release_previous_session(call_session)
                 corr_id = answer_call.get("correlation_id")
                 self._signaling.set_session_from_push(
                     session_id=call_session,
@@ -993,6 +994,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     device_id=answer_call.get("device_id") or device_id,
                 )
                 answer_sdp = self.convert_offer_to_answer_sdp(offer_sdp)
+                # Own the call's session before waiting for the ack: if the ack
+                # times out after the device took the answer, the close still
+                # has an id to terminate.
+                self._signaling_session_id = call_session
                 if isinstance(self._signaling, BticinoSignalingClient):
                     ack = await self._signaling.send_answer_with_ack(answer_sdp, session_id=call_session)
                     if isinstance(ack, dict) and ack.get("error"):
@@ -1053,6 +1058,13 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         except Exception as err:
             _LOGGER.exception("Failed to handle WebRTC offer")
             send_message(WebRTCError(code="offer_failed", message=str(err)))
+
+    async def _release_previous_session(self, call_session: str | None) -> None:
+        """Give back this camera's earlier session (a live view) before answering a call."""
+        previous = self._signaling_session_id
+        if previous and previous != call_session:
+            self._signaling_session_id = None
+            await self._terminate(previous)
 
     async def _release_stale_session(self) -> None:
         """Terminate a session this camera left behind on an earlier attempt.
@@ -1223,12 +1235,16 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             return
 
         self._ha_session_id = call_session
+        previous_session = self._signaling_session_id
         self._signaling_session_id = call_session
         self._session_ready = False
         self._pending_candidates.clear()
 
         try:
             await self._await_pending_terminate()
+            if previous_session and previous_session != call_session:
+                # A live view open when the ring came still holds a peer slot.
+                await self._terminate(previous_session)
             if isinstance(self._signaling, BticinoSignalingClient):
                 await self._signaling.ensure_ready()
             else:
@@ -1268,7 +1284,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 error_msg = error.get("message", event_type) if error else event_type
                 _LOGGER.warning("Signaling event %s (native answer): %s", event_type, error_msg)
                 if event_type in ("terminate", "rescind"):
-                    self.coordinator.clear_active_call(sig_session_id)
+                    self.coordinator.clear_active_call(sig_session_id, end_reason=event_type)
                 send_event({"type": "error", "code": event_type, "message": error_msg})
 
             self._signaling._on_candidate = on_candidate
@@ -1356,7 +1372,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._pending_candidates.clear()
         self._signaling_session_id = None
         if signaling_session_id:
-            self.coordinator.clear_active_call(signaling_session_id)
+            self.coordinator.clear_active_call(signaling_session_id, end_reason="hangup")
             self._pending_terminate = self.hass.async_create_task(self._terminate(signaling_session_id))
 
 

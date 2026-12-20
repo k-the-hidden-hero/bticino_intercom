@@ -547,6 +547,45 @@ class TestCallSessionWatchdog:
 
         assert EXTERNAL_UNIT_ID not in coordinator._active_calls
 
+    async def test_inactivity_keeps_the_ring_answerable(
+        self,
+        hass: HomeAssistant,
+        coordinator: BticinoIntercomCoordinator,
+    ) -> None:
+        """Offer copies stop after ~15 s but the ring lasts ~30 s: the camera must still answer it."""
+        now = datetime.now(UTC)
+        coordinator._active_call = {"session_id": SESSION_ID, "module_id": EXTERNAL_UNIT_ID, "sdp": "v=0"}
+        coordinator._active_calls[EXTERNAL_UNIT_ID] = {
+            "session_id": SESSION_ID,
+            "started": now - timedelta(seconds=CALL_RETRANSMIT_WINDOW + 1),
+            "last_seen": now - timedelta(seconds=CALL_RETRANSMIT_WINDOW + 1),
+            "watchdog": None,
+        }
+        with patch(
+            "custom_components.bticino_intercom.coordinator.asyncio.sleep",
+            side_effect=[None, asyncio.CancelledError],
+        ):
+            await coordinator._call_session_watchdog(EXTERNAL_UNIT_ID)
+
+        assert EXTERNAL_UNIT_ID not in coordinator._active_calls
+        assert coordinator.active_call is not None
+
+    async def test_hanging_up_in_ha_fires_end_once(
+        self,
+        hass: HomeAssistant,
+        coordinator: BticinoIntercomCoordinator,
+    ) -> None:
+        """Closing the answered stream ends the call; the device's terminate after it is a copy."""
+        coordinator._active_call = {"session_id": SESSION_ID, "module_id": EXTERNAL_UNIT_ID, "sdp": "v=0"}
+        events = async_capture_events(hass, EVENT_CALL)
+
+        coordinator.clear_active_call(SESSION_ID, end_reason="hangup")
+        coordinator.clear_active_call(SESSION_ID, end_reason="hangup")
+        await hass.async_block_till_done()
+
+        assert [(e.data["type"], e.data.get("reason")) for e in events] == [("end", "hangup")]
+        assert coordinator._is_session_recently_closed(SESSION_ID)
+
     async def test_watchdog_closes_on_hard_timeout(
         self,
         hass: HomeAssistant,
@@ -1668,7 +1707,18 @@ class TestSecondaryUnlistedEntrance:
         assert coordinator.active_call is not None
         assert coordinator.active_call["module_id"] == EXTERNAL_UNIT_ID
         assert coordinator.active_call["source_module_id"] == unlisted_id
+        # The gateway opens the calling door only during a media session (#57).
+        assert coordinator.get_secondary_call_gateway() is None
+        coordinator.mark_call_answered(EXTERNAL_UNIT_ID)
         assert coordinator.get_secondary_call_gateway() == (BRIDGE_MAC, unlisted_id)
+        # With two door locks there is no telling which one the user meant.
+        coordinator.data["modules"]["second-lock"] = {
+            "id": "second-lock",
+            "type": "BNDL",
+            "variant": "BNDL:bndl_doorlock",
+        }
+        assert coordinator.get_secondary_call_gateway() is None
+        del coordinator.data["modules"]["second-lock"]
         assert (True, EXTERNAL_UNIT_ID) in [(args[2], args[3]) for args in signals]
         assert events[0].data["source_module_id"] == unlisted_id
 
