@@ -14,8 +14,8 @@ from custom_components.bticino_intercom.coordinator import BticinoIntercomCoordi
 
 # --- Constants matching real captured data ---
 
-HOME_ID = "67bdb3ed5b5e8e648a0b80f6"
-BRIDGE_MAC = "00:03:50:d9:a6:3b"
+HOME_ID = "0123456789abcdef01234567"
+BRIDGE_MAC = "00:03:50:00:00:01"
 EXTERNAL_UNIT_ID = "d9a63b-a06f-2ef633a2f733"
 EXTERNAL_UNIT_NAME = "Citofono Strada"
 DOORLOCK_ID = "d9a63b-a06f-2ef633a2f785"

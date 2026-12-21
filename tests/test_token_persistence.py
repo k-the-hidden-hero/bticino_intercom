@@ -52,9 +52,9 @@ def _make_default_patches(mock_token_store, mock_auth_override=None):
             raw_data={"name": "Test Home", "id": HOME_ID},
             modules=[
                 MagicMock(
-                    id="00:03:50:d9:a6:3b",
+                    id="00:03:50:00:00:01",
                     raw_data={
-                        "id": "00:03:50:d9:a6:3b",
+                        "id": "00:03:50:00:00:01",
                         "type": "BNC1",
                         "name": "Bridge",
                         "firmware_name": "1.0",
