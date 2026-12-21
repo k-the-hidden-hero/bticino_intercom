@@ -133,7 +133,7 @@ class _SafeAndroidFcmClient(FcmPushClient):
             _LOGGER.exception("FCM callback raised an unexpected error")
 
     async def _reset(self) -> None:
-        # Google closes idle MCS connections now and then; the receiver loop opens a new one.
+        # Google closes MCS connections now and then, even with heartbeats; the receiver loop opens a new one.
         _LOGGER.info("FCM connection reset (closed by Google or a missed heartbeat), reconnecting")
         self._terminate()
 

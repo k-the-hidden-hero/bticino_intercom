@@ -245,7 +245,7 @@ async def test_the_receiver_reconnects_when_google_closes_the_connection(
     mock_config_entry: MockConfigEntry,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Google closes idle MCS connections; the receiver must open a new one without logging an error."""
+    """Google closes MCS connections now and then; the receiver must open a new one without logging an error."""
     clients: list[_SafeAndroidFcmClient] = []
     second_client_started = asyncio.Event()
 
