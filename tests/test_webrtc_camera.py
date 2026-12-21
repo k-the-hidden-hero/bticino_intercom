@@ -120,7 +120,7 @@ async def test_answer_mode_when_active_call(
     camera.coordinator._active_call = {
         "session_id": "sess_incoming",
         "tag_id": "tag123",
-        "device_id": "00:03:50:d9:a6:3b",
+        "device_id": "00:03:50:00:00:01",
         "module_id": "d9a63b-a06f-2ef633a2f733",
         "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
     }
@@ -196,7 +196,7 @@ async def test_answer_mode_only_for_matching_module(
     camera_1.coordinator._active_call = {
         "session_id": "sess_other",
         "tag_id": "tag",
-        "device_id": "00:03:50:d9:a6:3b",
+        "device_id": "00:03:50:00:00:01",
         "module_id": EXTERNAL_UNIT_2_ID,
         "sdp": "v=0\r\ndevice sdp\r\n",
     }
@@ -225,7 +225,7 @@ async def test_answer_mode_uses_device_sdp(
     device_sdp = "v=0\r\no=- 123 IN IP4 0.0.0.0\r\ns=-\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=setup:actpass\r\n"
     coordinator._active_call = {
         "session_id": "test-session",
-        "module_id": "00:03:50:d9:a6:3b",
+        "module_id": "00:03:50:00:00:01",
         "sdp": device_sdp,
         "tag_id": "tag",
         "correlation_id": "corr",
