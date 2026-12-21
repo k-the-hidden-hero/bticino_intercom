@@ -1,0 +1,88 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "BTicino Hesap Bilgileri",
+        "description": "Netatmo/BTicino hesap bilgilerinizi girin.",
+        "data": {
+          "username": "Kullanıcı adı (e-posta)",
+          "password": "Şifre"
+        }
+      },
+      "reauth_confirm": {
+        "title": "BTicino için yeniden kimlik doğrulama",
+        "description": "{username} için kimlik bilgilerinin süresi doldu. Lütfen şifrenizi girin.",
+        "data": {
+          "password": "Şifre"
+        }
+      },
+      "select_home": {
+        "title": "BTicino evini seçin",
+        "description": "Hesabınızda birden fazla ev bulundu. Lütfen eklemek istediğiniz evi seçin.",
+        "data": {
+          "home_id": "Ev"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "BTicino/Netatmo API'sine bağlanılamadı. Ağ bağlantınızı kontrol edin.",
+      "invalid_auth": "Geçersiz kullanıcı adı, şifre veya API kimlik bilgileri.",
+      "unknown": "Bilinmeyen bir hata oluştu."
+    },
+    "abort": {
+      "already_configured": "Hesap zaten yapılandırılmış.",
+      "no_homes_found": "Bu BTicino hesabında ev bulunamadı.",
+      "reauth_successful": "Yeniden kimlik doğrulama başarılı oldu"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "BTicino Seçenekleri",
+        "description": "BTicino entegrasyonunun nasıl çalışacağını yapılandırın",
+        "data": {
+          "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanya kurulum yöntemi)",
+          "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
+          "history_retention_days": "Saklama süresi",
+          "history_max_events": "Saklanacak en fazla olay sayısı"
+        }
+      }
+    },
+    "abort": {
+      "cannot_connect": "Bağlanılamadı, lütfen daha sonra tekrar deneyin."
+    },
+    "error": {
+      "cannot_connect": "Bağlanılamadı, lütfen daha sonra tekrar deneyin."
+    }
+  },
+  "entity": {
+    "lock": {
+      "external_door": {
+        "name": "Dış kapı"
+      },
+      "internal_door": {
+        "name": "İç kapı"
+      }
+    },
+    "binary_sensor": {
+      "call": {
+        "name": "Çağrı"
+      }
+    },
+    "sensor": {
+      "last_event": {
+        "name": "Son olay"
+      }
+    },
+    "select": {
+      "do_not_disturb": {
+        "name": "Rahatsız etmeyin",
+        "state": {
+          "ringtone_on": "Zil sesi açık",
+          "temporarily_muted": "Geçici olarak sessiz",
+          "always_muted": "Her zaman sessiz"
+        }
+      }
+    }
+  }
+}
