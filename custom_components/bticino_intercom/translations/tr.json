@@ -1,0 +1,85 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "BTicino Hesap Bilgileri",
+        "description": "Netatmo/BTicino hesap bilgilerinizi girin.",
+        "data": {
+          "username": "Kullanıcı Adı (E-posta)",
+          "password": "Parola"
+        }
+      },
+      "reauth_confirm": {
+        "title": "BTicino Yeniden Kimlik Doğrulama",
+        "description": "{username} için kimlik bilgilerinin süresi doldu. Lütfen parolanızı girin.",
+        "data": {
+          "password": "Parola"
+        }
+      },
+      "select_home": {
+        "title": "BTicino Evini Seçin",
+        "description": "Hesabınız için birden fazla ev bulundu. Lütfen eklemek istediğiniz evi seçin.",
+        "data": {
+          "home_id": "Ev"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "BTicino/Netatmo API'sine bağlanılamadı. Ağ bağlantınızı kontrol edin.",
+      "invalid_auth": "Geçersiz kullanıcı adı, parola veya API kimlik bilgileri.",
+      "unknown": "Bilinmeyen bir hata oluştu."
+    },
+    "abort": {
+      "already_configured": "Hesap zaten yapılandırılmış.",
+      "no_homes_found": "Bu BTicino hesabı için hiç ev bulunamadı.",
+      "reauth_successful": "Yeniden kimlik doğrulama başarılı"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "BTicino Işık Seçenekleri",
+        "description": "BTicino ışıklarınızın nasıl davranacağını yapılandırın",
+        "data": {
+          "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanyol kurulum yöntemi)"
+        }
+      }
+    },
+    "abort": {
+      "cannot_connect": "Bağlantı başarısız oldu, lütfen daha sonra tekrar deneyin."
+    },
+    "error": {
+      "cannot_connect": "Bağlantı başarısız oldu, lütfen daha sonra tekrar deneyin."
+    }
+  },
+  "entity": {
+    "lock": {
+      "external_door": {
+        "name": "Dış Kapı"
+      },
+      "internal_door": {
+        "name": "İç Kapı"
+      }
+    },
+    "binary_sensor": {
+      "call": {
+        "name": "Çağrı"
+      }
+    },
+    "sensor": {
+      "last_event": {
+        "name": "Son Olay"
+      }
+    },
+    "select": {
+      "do_not_disturb": {
+        "name": "Rahatsız etme",
+        "state": {
+          "ringtone_on": "Zil sesi açık",
+          "temporarily_muted": "Geçici olarak sessiz",
+          "always_muted": "Her zaman sessiz"
+        }
+      }
+    }
+  }
+}
