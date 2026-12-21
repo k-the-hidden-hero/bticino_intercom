@@ -133,7 +133,8 @@ class _SafeAndroidFcmClient(FcmPushClient):
             _LOGGER.exception("FCM callback raised an unexpected error")
 
     async def _reset(self) -> None:
-        _LOGGER.debug("FCM stream error/reset requested; ending client for clean outer reconnect")
+        # Google closes idle MCS connections now and then; the receiver loop opens a new one.
+        _LOGGER.info("FCM connection reset (closed by Google or a missed heartbeat), reconnecting")
         self._terminate()
 
 
@@ -363,7 +364,8 @@ class BticinoFcmReceiver:
                         callback=self._on_fcm_message,
                         fcm_config=FIREBASE_CONFIG,
                         credentials=credentials,
-                        config=FcmPushClientConfig(abort_on_sequential_error_count=1),
+                        # Errors reach _reset(), which ends this client; the loop below reconnects.
+                        config=FcmPushClientConfig(abort_on_sequential_error_count=None),
                     )
                     await client.start()
                     if client.tasks:

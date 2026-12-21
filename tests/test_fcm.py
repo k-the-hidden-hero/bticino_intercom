@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from firebase_messaging.fcmpushclient import FcmPushClientRunState
 from firebase_messaging.proto.android_checkin_pb2 import DEVICE_ANDROID_OS
+from firebase_messaging.proto.mcs_pb2 import Close
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -20,6 +25,9 @@ from custom_components.bticino_intercom.fcm import (
     _SafeAndroidFcmClient,
     async_drop_fcm_registration,
 )
+
+# conftest stubs run_forever for every test; keep the real one for the reconnect test.
+_REAL_RUN_FOREVER = BticinoFcmReceiver.run_forever
 
 
 def test_safe_fcm_client_extracts_app_data_and_skips_deleted_messages() -> None:
@@ -230,3 +238,46 @@ async def test_a_refused_stored_device_registers_again(
     assert token == "new-token"
     save.assert_awaited_once_with({"fcm_token": "new-token", "credentials": new_creds})
     assert json.loads(post.call_args.args[3]["credentials"]) == {"device_token": "new-token"}
+
+
+async def test_the_receiver_reconnects_when_google_closes_the_connection(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Google closes idle MCS connections; the receiver must open a new one without logging an error."""
+    clients: list[_SafeAndroidFcmClient] = []
+    second_client_started = asyncio.Event()
+
+    class _ClosedByGoogle(_SafeAndroidFcmClient):
+        async def start(self) -> None:
+            self.do_listen = True
+            self.run_state = FcmPushClientRunState.STARTED
+            clients.append(self)
+            if len(clients) == 2:
+                second_client_started.set()
+                self.tasks = [asyncio.create_task(asyncio.sleep(3600))]
+                return
+            self.tasks = [
+                asyncio.create_task(self._handle_message(Close())),
+                asyncio.create_task(asyncio.sleep(3600)),
+            ]
+
+        async def stop(self) -> None:
+            self._terminate()
+
+    receiver = BticinoFcmReceiver(hass, mock_config_entry, MagicMock(), AsyncMock())
+    with (
+        patch("custom_components.bticino_intercom.fcm._SafeAndroidFcmClient", _ClosedByGoogle),
+        patch("custom_components.bticino_intercom.fcm.FCM_BACKOFF_INITIAL", 0),
+        patch.object(receiver, "_ensure_registered", new=AsyncMock(return_value=("token", {}))),
+    ):
+        task = asyncio.create_task(_REAL_RUN_FOREVER(receiver))
+        await asyncio.wait_for(second_client_started.wait(), 5)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert len(clients) == 2
+    assert "Shutting down push receiver" not in caplog.text
+    assert "FCM connection reset" in caplog.text
