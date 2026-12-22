@@ -139,6 +139,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         # The same broadcast delivers each status push once per registration
         # on the account, dozens of copies in #106.
         self._seen_status_pushes: dict[str, datetime] = {}
+        # Set when a session's incoming_call push arrives: the device drops an
+        # unmute sent before it (pybticino send_player).
+        self._incoming_call_events: dict[str, asyncio.Event] = {}
         # Current active call for WebRTC signaling (offer/answer SDP exchange)
         self._active_call: dict[str, Any] | None = None
         # Units whose current ring has been picked up, here or elsewhere. The
@@ -723,6 +726,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
         if event_type == "incoming_call":
             _LOGGER.info("Incoming call status event (with snapshot) for %s", device_name)
+            if extra_params.get("session_id"):
+                self.incoming_call_event(extra_params["session_id"]).set()
 
             snapshot_url = extra_params.get("snapshot_url")
             vignette_url = extra_params.get("vignette_url")
@@ -956,6 +961,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         cutoff = now - window
         self._closed_sessions = {sid: ts for sid, ts in self._closed_sessions.items() if ts > cutoff}
         self._closed_sessions[session_id] = now
+        self._incoming_call_events.pop(session_id, None)
+
+    def incoming_call_event(self, session_id: str) -> asyncio.Event:
+        """Return the event that is set once the session's incoming_call push arrives."""
+        return self._incoming_call_events.setdefault(session_id, asyncio.Event())
 
     def _is_duplicate_status_push(self, event_type: str, extra_params: dict[str, Any]) -> bool:
         """Return True if this status push was already processed, else record it.

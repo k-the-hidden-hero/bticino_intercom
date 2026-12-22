@@ -23,7 +23,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import utc_from_timestamp, utcnow
-from pybticino import AsyncAccount, SignalingClient
+from pybticino import AsyncAccount, PyBticinoException, SignalingClient
 from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
 
 try:  # Home Assistant 2026.11 and later
@@ -50,6 +50,10 @@ ANSWER_TIMEOUT_SECONDS = 20
 # it needs far longer than a live-view offer. The device rings for ~30s (the
 # push events carry expiry=30); allow for that plus the pick-up.
 CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
+
+# How long an answered call waits for the device's incoming_call push before the
+# unmute goes out anyway: an HDL BPAC never sends one (#137).
+INCOMING_CALL_WAIT_SECONDS = 5
 
 # Sessions this camera terminated, remembered so the device's own terminate for
 # one of them, arriving after the next offer went out, is not taken for the new
@@ -360,6 +364,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._answered_call_session: str | None = None
         # Watchdog that frees the device peer slot when no answer ever arrives
         self._answer_watchdog: asyncio.Task | None = None
+        self._unmute_task: asyncio.Task | None = None
         self._poster_event_id: str | None = None
         self._poster_bytes: bytes | None = None
 
@@ -978,7 +983,16 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     device_id,
                 )
                 answer_sdp = self.convert_offer_to_answer_sdp(offer_sdp)
-                await self._signaling.send_answer(answer_sdp, session_id=call_session)
+                ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
+                if ack and ack.get("error"):
+                    error = ack["error"]
+                    send_message(WebRTCError(code="answer_refused", message=str(error.get("message", error))))
+                    return
+                if self._ha_session_id != session_id:
+                    # Closed while the answer awaited its ack: the device took a
+                    # call nobody is listening to, so hang it up.
+                    await self._terminate(call_session)
+                    return
                 self._answered_call_session = call_session
                 self.coordinator.mark_call_answered(self._module_id)
 
@@ -1024,6 +1038,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 self._signaling_session_id = answer_call.get("session_id")
                 self._session_ready = True
                 await self._flush_pending_candidates()
+                self._unmute_task = self.hass.async_create_background_task(
+                    self._async_unmute_answered_call(self._signaling_session_id),
+                    f"{DOMAIN} unmute {self._signaling_session_id}",
+                )
 
         except Exception as err:
             _LOGGER.exception("Failed to handle WebRTC offer")
@@ -1107,6 +1125,26 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._signaling_session_id = None
         await self._terminate(session_id)
 
+    async def _async_unmute_answered_call(self, session_id: str) -> None:
+        """Take the call Home Assistant just answered off hold.
+
+        Until it gets ``unmute`` the device keeps ringing with its microphone
+        and speaker closed. It drops an ``unmute`` sent before its own
+        incoming_call push, and a second one would mute the call again.
+        """
+        try:
+            async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
+                await self.coordinator.incoming_call_event(session_id).wait()
+        except TimeoutError:
+            _LOGGER.debug("No incoming_call push for session %s; sending unmute anyway", session_id)
+        if self._signaling_session_id != session_id:
+            # The stream was closed in the meantime.
+            return
+        try:
+            await self._signaling.send_player("unmute", session_id=session_id)
+        except PyBticinoException as err:
+            _LOGGER.warning("Could not take call %s off hold: %s", session_id, err)
+
     async def async_on_webrtc_candidate(self, session_id: str, candidate: RTCIceCandidateInit) -> None:
         """Forward an ICE candidate from the HA frontend to the device.
 
@@ -1171,6 +1209,9 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         )
         self._ha_session_id = None
         self._cancel_answer_watchdog()
+        if self._unmute_task is not None:
+            self._unmute_task.cancel()
+            self._unmute_task = None
         self._session_ready = False
         self._pending_candidates.clear()
         self._signaling_session_id = None
