@@ -127,7 +127,7 @@ async def test_answer_mode_when_active_call(
 
     # Mock signaling
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -168,7 +168,7 @@ async def test_answering_marks_the_call_answered(
         "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
     }
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -203,7 +203,7 @@ async def test_answer_mode_only_for_matching_module(
 
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
     signaling.send_offer = AsyncMock(return_value="sess_new")
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={})
     signaling._is_connected = True
     signaling.is_connected = True
 
@@ -248,7 +248,7 @@ async def test_offer_mode_when_no_active_call(
 
     # Mock signaling
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={})
     signaling.send_offer = AsyncMock(return_value="sess_new")
     signaling._is_connected = True
     signaling.is_connected = True
@@ -463,3 +463,112 @@ async def test_poster_ignores_bridge_keyed_calls_with_several_external_units(
     )
 
     assert await camera.async_camera_image() == b"rtc-old"
+
+
+def _prep_answer_mode(hass, mock_setup_entry, ack):
+    """Put an incoming call on the camera's unit and mock the answer path."""
+    camera = _get_webrtc_camera(hass, mock_setup_entry)
+    camera.coordinator._active_call = {
+        "session_id": "sess_incoming",
+        "tag_id": "tag123",
+        "device_id": BRIDGE_MAC,
+        "module_id": camera._module_id,
+        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
+    }
+    signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
+    signaling.send_answer = AsyncMock(return_value=ack)
+    signaling.send_player = AsyncMock(return_value={})
+    signaling.is_connected = True
+    return camera, signaling
+
+
+async def test_refused_answer_is_reported_and_not_marked_answered(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A refused answer reaches the browser as an error, not as a call in progress."""
+    from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCError
+
+    camera, signaling = _prep_answer_mode(
+        hass, mock_setup_entry, {"error": {"code": 2, "message": "Invalid access_token"}}
+    )
+    messages = []
+    with patch.object(camera.coordinator, "mark_call_answered") as mark_call_answered:
+        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", messages.append)
+
+    errors = [m for m in messages if isinstance(m, WebRTCError)]
+    assert [e.code for e in errors] == ["answer_refused"]
+    assert errors[0].message == "Invalid access_token"
+    assert not [m for m in messages if isinstance(m, WebRTCAnswer)]
+    mark_call_answered.assert_not_called()
+    assert camera._unmute_task is None
+    signaling.send_player.assert_not_called()
+
+
+async def test_unmute_waits_for_the_incoming_call_push(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """The device drops an unmute sent before its incoming_call push."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+    await hass.async_block_till_done(wait_background_tasks=False)
+    signaling.send_player.assert_not_called()
+
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera._unmute_task
+
+    signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+async def test_unmute_goes_out_without_an_incoming_call_push(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A bridge that never sends incoming_call (HDL BPAC, #137) still gets its unmute."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    with patch("custom_components.bticino_intercom.camera.INCOMING_CALL_WAIT_SECONDS", 0):
+        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+        await camera._unmute_task
+
+    signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+async def test_closing_the_stream_before_the_push_sends_no_unmute(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A stream closed while waiting must not unmute a call nobody is watching."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+    task = camera._unmute_task
+    camera.close_webrtc_session("ha_sess")
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await hass.async_block_till_done()
+
+    assert task.cancelled()
+    signaling.send_player.assert_not_called()
+
+
+async def test_closing_the_stream_during_the_answer_ack_hangs_up(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """A popup dismissed while the answer awaits its ack must not leave the call answered."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    async def ack_after_close(*_args, **_kwargs):
+        camera.close_webrtc_session("ha_sess")
+        return {}
+
+    signaling.send_answer = AsyncMock(side_effect=ack_after_close)
+    with patch.object(camera.coordinator, "mark_call_answered") as mark_call_answered:
+        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+
+    mark_call_answered.assert_not_called()
+    assert camera._unmute_task is None
+    signaling.send_player.assert_not_called()
+    signaling.send_terminate.assert_awaited_with("sess_incoming")

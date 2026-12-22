@@ -324,6 +324,17 @@ class TestStatusIncomingCall:
         # active_call should still be set from the offer
         assert coordinator.active_call is not None
 
+    async def test_incoming_call_sets_the_session_event(
+        self, coordinator: BticinoIntercomCoordinator, ws_incoming_call: dict
+    ) -> None:
+        """The answer path holds its unmute until this push has arrived."""
+        event = coordinator.incoming_call_event(SESSION_ID)
+        assert not event.is_set()
+
+        await coordinator._process_websocket_event(ws_incoming_call)
+
+        assert event.is_set()
+
 
 class TestStatusMissedCall:
     """Test BNC1-missed_call status event processing."""

@@ -37,8 +37,9 @@ What the config and the code don't tell you:
 - BNC1 firmware reboots when an offer's SDP grows past about 8 KB, so the offer is trimmed to H264. The filter removes payload types and keeps their numbers, so the device's answer stays valid.
 - The device uses Chrome's payload type numbers (111 Opus, 109 H264) whatever the SDP says, so live video works in Chrome/Chromium only. Analysis: `docs/firefox-webrtc-investigation.md`.
 - HA 2026.11 native two-way audio: the talk button closes the stream and sends a new offer with the mic track, so closing a session must free its peer slot before the next offer goes out.
-- How the device microphone is switched on is unsettled: pybticino `docs/webrtc-audio.md` and `camera.py` disagree (pybticino#31, step 4).
-- EasyKit `BDIY`: an incoming call's offer arrives only as an FCM push, and the call becomes accepted after one `{"type":"player","value":"unmute"}` sent once the peer connection is `connected`. `unmute` toggles, so a second one mutes the call. Work in progress in #72.
+- How the device microphone is switched on in live view is unsettled: pybticino `docs/webrtc-audio.md` and `camera.py` disagree (pybticino#31, step 4).
+- Answering a call takes two messages: the answer, then one `{"type":"player","value":"unmute"}`, without which the device keeps ringing with its microphone closed. The device drops an `unmute` sent before its own `incoming_call` push, and `unmute` toggles, so a second one mutes the call. `camera.py` sends it once, after the session's `incoming_call` push or after `INCOMING_CALL_WAIT_SECONDS` when none comes (an HDL `BPAC` never sends one, #137).
+- EasyKit `BDIY`, Classe 300 EOS `BNCX`, `BNC1` hw 200 (all reported on #72) and HDL `BPAC` (#137): an incoming call's offer arrives only as an FCM push. FCM support is in progress in #72.
 
 ## Workflow
 

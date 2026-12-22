@@ -46,7 +46,7 @@ def _signaling(hass: HomeAssistant, entry: MockConfigEntry, *, offer_sessions: l
     signaling.send_offer = AsyncMock(side_effect=list(offer_sessions))
     signaling.send_terminate = AsyncMock()
     signaling.send_candidate = AsyncMock()
-    signaling.send_answer = AsyncMock()
+    signaling.send_answer = AsyncMock(return_value={})
     # The shared client's "current" session belongs to whoever offered last;
     # the camera must never fall back to it.
     signaling.session_id = "someone-elses-session"
