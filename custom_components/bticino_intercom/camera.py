@@ -350,6 +350,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._turn_servers: list[RTCIceServer] = []
         # Buffer for ICE candidates that arrive before session is ready
         self._pending_candidates: list[RTCIceCandidateInit] = []
+        self._incoming_candidate_mlines: dict[int, int] | None = None
         self._session_ready = False
         # The browser stream this camera currently serves, and the signaling
         # session the device opened for it. One camera serves one stream: a
@@ -656,48 +657,6 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         return "\r\n".join(result)
 
     @staticmethod
-    def _reorder_mlines(answer_sdp: str, offer_sdp: str) -> str:
-        """Reorder m-lines in the answer to match the offer's order.
-
-        RFC 8829 requires the answer's m-lines to appear in the same order
-        as the offer's. The device SDP may have (video, audio) while the
-        browser offer has (audio, video) — or vice versa.
-        """
-
-        def _extract_mline_order(sdp: str) -> list[str]:
-            return [line.split()[0].split("=")[1] for line in sdp.split("\r\n") if line.startswith("m=")]
-
-        offer_order = _extract_mline_order(offer_sdp)
-        answer_order = _extract_mline_order(answer_sdp)
-
-        if offer_order == answer_order:
-            return answer_sdp
-
-        # Keep the terminal CRLF out of the media sections: an empty item
-        # would become an invalid blank line when the last section moves.
-        lines = answer_sdp.removesuffix("\r\n").split("\r\n")
-        session_lines: list[str] = []
-        sections: dict[str, list[str]] = {}
-        current_type: str | None = None
-
-        for line in lines:
-            if line.startswith("m="):
-                current_type = line.split()[0].split("=")[1]
-                sections.setdefault(current_type, []).append(line)
-            elif current_type is None:
-                session_lines.append(line)
-            else:
-                sections[current_type].append(line)
-
-        # Rebuild in offer's order
-        result = list(session_lines)
-        for mtype in offer_order:
-            if mtype in sections:
-                result.extend(sections[mtype])
-
-        return "\r\n".join(result) + "\r\n"
-
-    @staticmethod
     def _split_sdp_sections(sdp: str) -> tuple[list[str], list[list[str]]]:
         """Split an SDP into its session-level lines and its m-sections."""
         session: list[str] = []
@@ -783,17 +742,127 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         """
         return offer_sdp.replace("a=setup:actpass", "a=setup:active")
 
+    @classmethod
+    def _align_incoming_sdp(cls, sdp: str, offer_sdp: str) -> tuple[str, dict[int, int]]:
+        """Match incoming media sections, MIDs and BUNDLE to the peer's offer.
+
+        The two independent offers use different MID namespaces (for example
+        video0/audio1 and 0/1). Reordering alone fails the browser's MID check.
+        Return output-to-input media indexes too. ICE must additionally resolve
+        these to the negotiated BUNDLE transport, not just the media section.
+        Codec payload numbers and transport credentials are left intact.
+        """
+        session, sections = cls._split_sdp_sections(sdp)
+        offer_session, offer_sections = cls._split_sdp_sections(offer_sdp)
+        remaining = list(enumerate(sections))
+        rebuilt: list[list[str]] = []
+        indexes: dict[int, int] = {}
+        mids: dict[str, str] = {}
+        for output_index, offered in enumerate(offer_sections):
+            media, mid = cls._section_key(offered)
+            match = next((item for item in remaining if cls._section_key(item[1]) == (media, mid)), None)
+            if match is None:
+                match = next((item for item in remaining if cls._section_key(item[1])[0] == media), None)
+            if match is None:
+                header = offered[0].split()
+                section = [" ".join([header[0], "0", *header[2:]]), "c=IN IP4 0.0.0.0", "a=inactive"]
+                if mid:
+                    section.append(f"a=mid:{mid}")
+            else:
+                remaining.remove(match)
+                input_index, original = match
+                old_mid = cls._section_key(original)[1]
+                section = [
+                    f"a=mid:{mid}" if line.startswith("a=mid:") else line
+                    for line in original
+                    if not line.startswith("a=mid:") or mid
+                ]
+                if mid and not old_mid:
+                    section.append(f"a=mid:{mid}")
+                if original[0].split()[1] != "0":
+                    indexes[output_index] = input_index
+                    if old_mid and mid:
+                        mids[old_mid] = mid
+            rebuilt.append(section)
+        if not indexes:
+            raise ValueError("Incoming SDP has no matching media sections")
+
+        offered_bundle = [
+            mid for line in offer_session if line.startswith("a=group:BUNDLE ") for mid in line.split()[1:]
+        ]
+        lines: list[str] = []
+        for line in session:
+            if line.startswith("a=group:BUNDLE "):
+                members = {mids[mid] for mid in line.split()[1:] if mid in mids}
+                bundle = [mid for mid in offered_bundle if mid in members]
+                if bundle:
+                    lines.append("a=group:BUNDLE " + " ".join(bundle))
+            else:
+                lines.append(line)
+        for section in rebuilt:
+            lines.extend(section)
+        return "\r\n".join(lines) + "\r\n", indexes
+
+    @classmethod
+    def _incoming_ice_indexes(cls, source_sdp: str, target_sdp: str, media_indexes: dict[int, int]) -> dict[int, int]:
+        """Map candidates to the receiver's shared transport after SDP rewriting.
+
+        Chromium silently ignores candidates on non-tag BUNDLE sections. A
+        source's shared transport also remains usable when one of its media
+        sections was omitted, provided a bundled sibling is still negotiated.
+        """
+
+        def transports(sdp: str) -> dict[int, int]:
+            session, sections = cls._split_sdp_sections(sdp)
+            active = {i: i for i, section in enumerate(sections) if section[0].split()[1] != "0"}
+            mids = {cls._section_key(section)[1]: i for i, section in enumerate(sections)}
+            for line in session:
+                if not line.startswith("a=group:BUNDLE "):
+                    continue
+                members = line.split()[1:]
+                if not members:
+                    continue
+                tag = mids.get(members[0])
+                if tag not in active:
+                    continue
+                for mid in members:
+                    index = mids.get(mid)
+                    if index in active:
+                        active[index] = tag
+            return active
+
+        source = transports(source_sdp)
+        target = transports(target_sdp)
+        shared = {}
+        for source_index, target_index in media_indexes.items():
+            if source_index not in source or target_index not in target:
+                continue
+            source_transport, target_transport = source[source_index], target[target_index]
+            if source_transport in shared and shared[source_transport] != target_transport:
+                raise ValueError("Cannot map bundled ICE to separate transports")
+            shared[source_transport] = target_transport
+        return {index: shared[transport] for index, transport in source.items() if transport in shared}
+
+    async def _send_browser_candidate(self, candidate: RTCIceCandidateInit) -> None:
+        """Translate browser m-line indexes when answering a device offer."""
+        index = candidate.sdp_m_line_index or 0
+        if self._incoming_candidate_mlines is not None:
+            if index not in self._incoming_candidate_mlines:
+                return  # No device transport for a rejected/omitted section.
+            index = self._incoming_candidate_mlines[index]
+        await self._signaling.send_candidate(
+            candidate=candidate.candidate,
+            sdp_m_line_index=index,
+            session_id=self._signaling_session_id,
+        )
+
     async def _flush_pending_candidates(self) -> None:
         """Send all buffered ICE candidates now that the session is ready."""
         if not self._pending_candidates:
             return
         _LOGGER.debug("Flushing %d buffered ICE candidates", len(self._pending_candidates))
         for candidate in self._pending_candidates:
-            await self._signaling.send_candidate(
-                candidate=candidate.candidate,
-                sdp_m_line_index=candidate.sdp_m_line_index or 0,
-                session_id=self._signaling_session_id,
-            )
+            await self._send_browser_candidate(candidate)
         self._pending_candidates.clear()
 
     def _is_foreign_session(self, sig_session_id: str | None) -> bool:
@@ -875,6 +944,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
 
         self._ha_session_id = session_id
         self._session_ready = False
+        self._incoming_candidate_mlines = None
         self._pending_candidates.clear()
         # Keep the browser's own offer: the answer we hand back has to line up
         # with it, not with the rewritten copy we send to the device.
@@ -893,6 +963,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 # A newer offer (or a close) arrived while we were waiting; it
                 # owns the camera now, so this one must not touch the callbacks.
                 return
+
+            incoming_device_to_browser: dict[int, int] | None = None
 
             # Set up callbacks for this session
             async def on_answer(sig_session_id: str, sdp: str) -> None:
@@ -919,7 +991,11 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 if self._is_foreign_session(sig_session_id):
                     return
                 candidate_str = ice.get("candidate", "")
-                sdp_m_line_index = ice.get("sdp_m_line_index", ice.get("sdpMLineIndex", 0))
+                sdp_m_line_index = ice.get("sdp_m_line_index", ice.get("sdpMLineIndex", 0)) or 0
+                if incoming_device_to_browser is not None:
+                    if sdp_m_line_index not in incoming_device_to_browser:
+                        return
+                    sdp_m_line_index = incoming_device_to_browser[sdp_m_line_index]
                 _LOGGER.debug("Received remote ICE candidate (m=%d)", sdp_m_line_index)
                 send_message(
                     WebRTCCandidate(
@@ -982,7 +1058,19 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     call_session,
                     device_id,
                 )
-                answer_sdp = self.convert_offer_to_answer_sdp(offer_sdp)
+                device_sdp, browser_to_device_media = self._align_incoming_sdp(answer_call["sdp"], browser_offer_sdp)
+                incoming_device_to_browser = self._incoming_ice_indexes(
+                    answer_call["sdp"],
+                    device_sdp,
+                    {device: browser for browser, device in browser_to_device_media.items()},
+                )
+                answer_sdp, device_to_browser_media = self._align_incoming_sdp(offer_sdp, answer_call["sdp"])
+                browser_to_device_ice = self._incoming_ice_indexes(
+                    browser_offer_sdp,
+                    answer_sdp,
+                    {browser: device for device, browser in device_to_browser_media.items()},
+                )
+                answer_sdp = self.convert_offer_to_answer_sdp(answer_sdp)
                 ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
                 if ack and ack.get("error"):
                     error = ack["error"]
@@ -996,12 +1084,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 self._answered_call_session = call_session
                 self.coordinator.mark_call_answered(self._module_id)
 
-                # Send the device's original offer to the browser as the "answer".
-                # The browser needs a remote SDP to complete the WebRTC handshake.
-                # The device's offer serves this role — it contains the device's
-                # media capabilities, ICE credentials, and DTLS fingerprint.
-                # Reorder m-lines to match the browser's offer (RFC 8829).
-                device_sdp = self._reorder_mlines(answer_call["sdp"], offer_sdp)
+                self._incoming_candidate_mlines = browser_to_device_ice
+                # Present the device's offer to the browser with the
+                # complementary DTLS role to the one sent to the device.
+                device_sdp = device_sdp.replace("a=setup:actpass", "a=setup:passive")
                 send_message(WebRTCAnswer(answer=device_sdp))
             else:
                 # --- Offer mode: initiate on-demand call ---
@@ -1158,11 +1244,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             self._pending_candidates.append(candidate)
             return
 
-        await self._signaling.send_candidate(
-            candidate=candidate.candidate,
-            sdp_m_line_index=candidate.sdp_m_line_index or 0,
-            session_id=self._signaling_session_id,
-        )
+        await self._send_browser_candidate(candidate)
 
     @callback
     def _async_get_webrtc_client_configuration(self) -> WebRTCClientConfiguration:
@@ -1213,6 +1295,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             self._unmute_task.cancel()
             self._unmute_task = None
         self._session_ready = False
+        self._incoming_candidate_mlines = None
         self._pending_candidates.clear()
         self._signaling_session_id = None
         if signaling_session_id:
