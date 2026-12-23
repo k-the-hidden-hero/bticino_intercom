@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
 from homeassistant.components.camera import CameraEntityFeature
 from homeassistant.core import HomeAssistant
@@ -514,6 +515,7 @@ async def test_unmute_waits_for_the_incoming_call_push(
     camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
 
     await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    camera.async_webrtc_connected("ha_sess")
     await hass.async_block_till_done(wait_background_tasks=False)
     signaling.send_player.assert_not_called()
 
@@ -521,6 +523,131 @@ async def test_unmute_waits_for_the_incoming_call_push(
     await camera._unmute_task
 
     signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+async def test_unmute_waits_for_current_browser_media(hass, mock_setup_entry, hass_ws_client):
+    """The released card's notification must refer to the current stream."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    await hass.async_block_till_done(wait_background_tasks=False)
+    signaling.send_player.assert_not_awaited()
+
+    client = await hass_ws_client(hass)
+    for msg_id, session_id in enumerate(("old_session", "ha_sess", "ha_sess"), start=1):
+        await client.send_json(
+            {
+                "id": msg_id,
+                "type": "bticino_intercom/webrtc_connected",
+                "entity_id": camera.entity_id,
+                "session_id": session_id,
+            }
+        )
+        assert (await client.receive_json())["success"]
+        if session_id == "old_session":
+            assert not camera._browser_connected.is_set()
+            signaling.send_player.assert_not_awaited()
+
+    await camera._unmute_task
+    signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+@pytest.mark.parametrize("target", ["missing", "snapshot", "read_only"])
+async def test_webrtc_connected_requires_a_controllable_intercom_camera(
+    hass, mock_setup_entry, hass_ws_client, hass_read_only_access_token, target
+):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    entity_id = camera.entity_id
+    error = "not_found"
+    if target == "read_only":
+        client = await hass_ws_client(hass, access_token=hass_read_only_access_token)
+        error = "unauthorized"
+    else:
+        client = await hass_ws_client(hass)
+        if target == "missing":
+            entity_id = "camera.does_not_exist"
+        else:
+            entity_id = next(e for e in hass.states.async_entity_ids(CAMERA_DOMAIN) if "snapshot" in e)
+
+    await client.send_json(
+        {"id": 1, "type": "bticino_intercom/webrtc_connected", "entity_id": entity_id, "session_id": "ha_sess"}
+    )
+    assert (await client.receive_json())["error"]["code"] == error
+    assert not camera._browser_connected.is_set()
+    signaling.send_player.assert_not_awaited()
+    camera.close_webrtc_session("ha_sess")
+    await hass.async_block_till_done()
+
+
+async def test_unmute_retains_status_observed_before_own_rescind(hass, mock_setup_entry):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+
+    async def ack_after_rescind(*_args, **_kwargs):
+        camera.coordinator._mark_session_closed("sess_incoming")
+        return {}
+
+    signaling.send_answer.side_effect = ack_after_rescind
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    camera.async_webrtc_connected("ha_sess")
+    await hass.async_block_till_done(wait_background_tasks=False)
+    assert camera._unmute_task.done()
+    signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+@pytest.mark.parametrize("status", ["accepted_call", "missed_call"])
+async def test_unmute_skips_a_ring_that_ended_while_waiting(hass, mock_setup_entry, status):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    camera.coordinator._is_duplicate_status_push(status, {"session_id": "sess_incoming"})
+    camera.async_webrtc_connected("ha_sess")
+    await camera._unmute_task
+    signaling.send_player.assert_not_awaited()
+
+
+async def test_unmute_skips_remote_termination_while_waiting(hass, mock_setup_entry):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    task = camera._unmute_task
+    await signaling._on_event("sess_incoming", "terminate", {})
+    camera.async_webrtc_connected("ha_sess")
+    await hass.async_block_till_done()
+    assert task.cancelled()
+    signaling.send_player.assert_not_awaited()
+
+
+async def test_remote_termination_during_answer_ack_starts_no_unmute_task(hass, mock_setup_entry):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    async def ack_after_termination(*_args, **_kwargs):
+        await signaling._on_event("sess_incoming", "terminate", {})
+        return {}
+
+    signaling.send_answer.side_effect = ack_after_termination
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    assert camera._unmute_task is None
+    signaling.send_player.assert_not_awaited()
+
+
+async def test_unmute_waiting_on_a_replaced_stream_is_cancelled(hass, mock_setup_entry):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "old_session", [].append)
+    task = camera._unmute_task
+    camera.coordinator._active_call = None
+    signaling.send_offer = AsyncMock(return_value="outgoing")
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "new_session", [].append)
+    camera.async_webrtc_connected("old_session")
+    await hass.async_block_till_done(wait_background_tasks=False)
+    assert task.cancelled()
+    assert not camera._browser_connected.is_set()
+    signaling.send_player.assert_not_awaited()
+    camera.close_webrtc_session("new_session")
+    await hass.async_block_till_done()
 
 
 async def test_unmute_goes_out_without_an_incoming_call_push(
@@ -532,8 +659,18 @@ async def test_unmute_goes_out_without_an_incoming_call_push(
 
     with patch("custom_components.bticino_intercom.camera.INCOMING_CALL_WAIT_SECONDS", 0):
         await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+        camera.async_webrtc_connected("ha_sess")
         await camera._unmute_task
 
+    signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
+
+
+async def test_unmute_falls_back_for_client_without_media_notification(hass, mock_setup_entry):
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    camera.coordinator.incoming_call_event("sess_incoming").set()
+    with patch("custom_components.bticino_intercom.camera.INCOMING_CALL_WAIT_SECONDS", 0):
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+        await camera._unmute_task
     signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
 
 
@@ -573,3 +710,25 @@ async def test_closing_the_stream_during_the_answer_ack_hangs_up(
     assert camera._unmute_task is None
     signaling.send_player.assert_not_called()
     signaling.send_terminate.assert_awaited_with("sess_incoming")
+
+
+async def test_closing_during_candidate_flush_starts_no_unmute_task(hass, mock_setup_entry):
+    from webrtc_models import RTCIceCandidateInit
+
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+
+    async def ack_with_candidate(*_args, **_kwargs):
+        await camera.async_on_webrtc_candidate(
+            "ha_sess", RTCIceCandidateInit(candidate="candidate:audio", sdp_m_line_index=0)
+        )
+        return {}
+
+    async def close_during_flush(*_args, **_kwargs):
+        camera.close_webrtc_session("ha_sess")
+
+    signaling.send_answer.side_effect = ack_with_candidate
+    signaling.send_candidate.side_effect = close_during_flush
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    await hass.async_block_till_done()
+    assert camera._unmute_task is None
+    signaling.send_player.assert_not_awaited()

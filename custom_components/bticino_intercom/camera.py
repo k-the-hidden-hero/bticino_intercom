@@ -51,8 +51,8 @@ ANSWER_TIMEOUT_SECONDS = 20
 # push events carry expiry=30); allow for that plus the pick-up.
 CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
 
-# How long an answered call waits for the device's incoming_call push before the
-# unmute goes out anyway: an HDL BPAC never sends one (#137).
+# How long an answered call waits for the incoming_call push and the browser's
+# media connection. Some devices (#137) and clients never report one of them.
 INCOMING_CALL_WAIT_SECONDS = 5
 
 # Sessions this camera terminated, remembered so the device's own terminate for
@@ -356,6 +356,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         # session the device opened for it. One camera serves one stream: a
         # new offer releases the previous session (_release_stale_session).
         self._ha_session_id: str | None = None
+        self._browser_connected = asyncio.Event()
         self._signaling_session_id: str | None = None
         self._ended_sessions: deque[str] = deque(maxlen=ENDED_SESSIONS_REMEMBERED)
         # Terminate started by close_webrtc_session; the next offer waits for
@@ -943,6 +944,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             return
 
         self._ha_session_id = session_id
+        self._browser_connected = asyncio.Event()
+        self._cancel_unmute_task()
         self._session_ready = False
         self._incoming_candidate_mlines = None
         self._pending_candidates.clear()
@@ -1014,7 +1017,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 error_msg = error.get("message", event_type) if error else event_type
                 _LOGGER.warning("Signaling event %s: %s", event_type, error_msg)
                 # The device already dropped the session — no answer is coming.
+                if sig_session_id:
+                    self._ended_sessions.append(sig_session_id)
                 self._cancel_answer_watchdog()
+                self._cancel_unmute_task()
                 send_message(WebRTCError(code=event_type, message=error_msg))
 
             self._signaling._on_answer = on_answer
@@ -1053,6 +1059,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             if answer_call:
                 # --- Answer mode: respond to the device's incoming call ---
                 call_session = answer_call.get("session_id")
+                # Keep the event for this ring even if our own answer causes
+                # the push coordinator to remove its entry on a rescind.
+                incoming_status = self.coordinator.incoming_call_event(call_session)
+                browser_connected = self._browser_connected
                 _LOGGER.info(
                     "Answering incoming call (session=%s, device=%s)",
                     call_session,
@@ -1080,6 +1090,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     # Closed while the answer awaited its ack: the device took a
                     # call nobody is listening to, so hang it up.
                     await self._terminate(call_session)
+                    return
+                if call_session in self._ended_sessions:
                     return
                 self._answered_call_session = call_session
                 self.coordinator.mark_call_answered(self._module_id)
@@ -1124,8 +1136,12 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 self._signaling_session_id = answer_call.get("session_id")
                 self._session_ready = True
                 await self._flush_pending_candidates()
+                if self._ha_session_id != session_id:
+                    return
                 self._unmute_task = self.hass.async_create_background_task(
-                    self._async_unmute_answered_call(self._signaling_session_id),
+                    self._async_unmute_answered_call(
+                        self._signaling_session_id, session_id, incoming_status, browser_connected
+                    ),
                     f"{DOMAIN} unmute {self._signaling_session_id}",
                 )
 
@@ -1211,20 +1227,54 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._signaling_session_id = None
         await self._terminate(session_id)
 
-    async def _async_unmute_answered_call(self, session_id: str) -> None:
+    @callback
+    def async_webrtc_connected(self, session_id: str) -> None:
+        """Record media readiness reported by the current browser session."""
+        if self._ha_session_id == session_id and not self._browser_connected.is_set():
+            self._browser_connected.set()
+            _LOGGER.info("Browser media connected for session %s", session_id)
+
+    def _cancel_unmute_task(self) -> None:
+        """Cancel the unmute waiting for a stream that is being replaced."""
+        if self._unmute_task is not None:
+            self._unmute_task.cancel()
+            self._unmute_task = None
+
+    async def _async_unmute_answered_call(
+        self,
+        session_id: str,
+        browser_session_id: str,
+        incoming_status: asyncio.Event,
+        browser_connected: asyncio.Event,
+    ) -> None:
         """Take the call Home Assistant just answered off hold.
 
         Until it gets ``unmute`` the device keeps ringing with its microphone
         and speaker closed. It drops an ``unmute`` sent before its own
         incoming_call push, and a second one would mute the call again.
+        On some installations an early unmute may also be ignored while WebRTC
+        media is still connecting. The card reports when its connection is up.
         """
         try:
             async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
-                await self.coordinator.incoming_call_event(session_id).wait()
+                await incoming_status.wait()
+                await browser_connected.wait()
         except TimeoutError:
-            _LOGGER.debug("No incoming_call push for session %s; sending unmute anyway", session_id)
-        if self._signaling_session_id != session_id:
-            # The stream was closed in the meantime.
+            # Preserve support for bridges without incoming_call and clients
+            # which do not report media connectivity.
+            _LOGGER.info(
+                "Unmute readiness wait timed out (incoming_call=%s, browser_connected=%s)",
+                incoming_status.is_set(),
+                browser_connected.is_set(),
+            )
+        if (
+            self._ha_session_id != browser_session_id
+            or self._signaling_session_id != session_id
+            or session_id in self._ended_sessions
+            or self.coordinator.has_call_status("accepted_call", session_id)
+            or self.coordinator.has_call_status("missed_call", session_id)
+        ):
+            # The stream was replaced or the ring already ended/was accepted.
             return
         try:
             await self._signaling.send_player("unmute", session_id=session_id)
@@ -1291,9 +1341,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         )
         self._ha_session_id = None
         self._cancel_answer_watchdog()
-        if self._unmute_task is not None:
-            self._unmute_task.cancel()
-            self._unmute_task = None
+        self._cancel_unmute_task()
         self._session_ready = False
         self._incoming_candidate_mlines = None
         self._pending_candidates.clear()
