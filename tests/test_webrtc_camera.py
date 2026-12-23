@@ -122,7 +122,7 @@ async def test_answer_mode_when_active_call(
         "tag_id": "tag123",
         "device_id": "00:03:50:00:00:01",
         "module_id": "d9a63b-a06f-2ef633a2f733",
-        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
+        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
     }
 
     # Mock signaling
@@ -151,7 +151,10 @@ async def test_answer_mode_when_active_call(
 
     answer_messages = [m for m in messages if isinstance(m, WebRTCAnswer)]
     assert len(answer_messages) == 1
-    assert answer_messages[0].answer == "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n"
+    assert (
+        answer_messages[0].answer
+        == "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:passive\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+    )
 
 
 async def test_answering_marks_the_call_answered(
@@ -165,7 +168,7 @@ async def test_answering_marks_the_call_answered(
         "tag_id": "tag123",
         "device_id": BRIDGE_MAC,
         "module_id": camera._module_id,
-        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
+        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
     }
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
     signaling.send_answer = AsyncMock(return_value={})
@@ -174,9 +177,7 @@ async def test_answering_marks_the_call_answered(
     signaling.is_connected = True
 
     with patch.object(camera.coordinator, "mark_call_answered") as mark_call_answered:
-        await camera.async_handle_async_webrtc_offer(
-            "v=0\r\no=- 9 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n", "test_session", [].append
-        )
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "test_session", [].append)
 
     mark_call_answered.assert_called_once_with(camera._module_id)
 
@@ -473,7 +474,7 @@ def _prep_answer_mode(hass, mock_setup_entry, ack):
         "tag_id": "tag123",
         "device_id": BRIDGE_MAC,
         "module_id": camera._module_id,
-        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\n",
+        "sdp": "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
     }
     signaling = hass.data[DOMAIN][mock_setup_entry.entry_id]["signaling_client"]
     signaling.send_answer = AsyncMock(return_value=ack)
@@ -494,7 +495,7 @@ async def test_refused_answer_is_reported_and_not_marked_answered(
     )
     messages = []
     with patch.object(camera.coordinator, "mark_call_answered") as mark_call_answered:
-        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", messages.append)
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", messages.append)
 
     errors = [m for m in messages if isinstance(m, WebRTCError)]
     assert [e.code for e in errors] == ["answer_refused"]
@@ -512,7 +513,7 @@ async def test_unmute_waits_for_the_incoming_call_push(
     """The device drops an unmute sent before its incoming_call push."""
     camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
 
-    await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
     await hass.async_block_till_done(wait_background_tasks=False)
     signaling.send_player.assert_not_called()
 
@@ -530,7 +531,7 @@ async def test_unmute_goes_out_without_an_incoming_call_push(
     camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
 
     with patch("custom_components.bticino_intercom.camera.INCOMING_CALL_WAIT_SECONDS", 0):
-        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
         await camera._unmute_task
 
     signaling.send_player.assert_awaited_once_with("unmute", session_id="sess_incoming")
@@ -543,7 +544,7 @@ async def test_closing_the_stream_before_the_push_sends_no_unmute(
     """A stream closed while waiting must not unmute a call nobody is watching."""
     camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
 
-    await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
     task = camera._unmute_task
     camera.close_webrtc_session("ha_sess")
     camera.coordinator.incoming_call_event("sess_incoming").set()
@@ -566,7 +567,7 @@ async def test_closing_the_stream_during_the_answer_ack_hangs_up(
 
     signaling.send_answer = AsyncMock(side_effect=ack_after_close)
     with patch.object(camera.coordinator, "mark_call_answered") as mark_call_answered:
-        await camera.async_handle_async_webrtc_offer("v=0\r\na=setup:actpass\r\n", "ha_sess", [].append)
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
 
     mark_call_answered.assert_not_called()
     assert camera._unmute_task is None

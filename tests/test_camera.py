@@ -342,8 +342,8 @@ class TestConvertOfferToAnswerSdp:
         assert "a=setup:actpass" not in result
 
 
-class TestReorderMlines:
-    """Tests for BticinoWebRTCCamera._reorder_mlines static method."""
+class TestIncomingMediaOrder:
+    """Tests for media order and valid line endings in incoming SDP."""
 
     def test_matching_order_unchanged(self) -> None:
         """When order already matches, SDP is returned as-is."""
@@ -351,9 +351,10 @@ class TestReorderMlines:
 
         offer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\n"
         answer = (
-            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n"
+            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\na=sendonly\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendrecv\r\n"
         )
-        result = BticinoWebRTCCamera._reorder_mlines(answer, offer)
+        result, _ = BticinoWebRTCCamera._align_incoming_sdp(answer, offer)
         assert result == answer
 
     @pytest.mark.parametrize("media_order", [("audio", "video"), ("video", "audio")])
@@ -371,7 +372,7 @@ class TestReorderMlines:
         offer = session + sections[first] + sections[second]
         answer = (session + sections[second] + sections[first]).removesuffix("\r\n") + trailing_crlf
 
-        result = BticinoWebRTCCamera._reorder_mlines(answer, offer)
+        result, _ = BticinoWebRTCCamera._align_incoming_sdp(answer, offer)
 
         assert "\r\n\r\n" not in result
         assert result.endswith("\r\n")
@@ -403,7 +404,7 @@ class TestReorderMlines:
             "a=sendrecv\r\n"
             "a=fingerprint:sha-256 AA:BB\r\n"
         )
-        result = BticinoWebRTCCamera._reorder_mlines(answer, offer)
+        result, _ = BticinoWebRTCCamera._align_incoming_sdp(answer, offer)
         lines = result.split("\r\n")
         mlines = [line for line in lines if line.startswith("m=")]
         assert mlines[0].startswith("m=audio")
@@ -415,7 +416,7 @@ class TestReorderMlines:
 
         offer = "v=0\r\ns=-\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
         answer = "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n"
-        result = BticinoWebRTCCamera._reorder_mlines(answer, offer)
+        result, _ = BticinoWebRTCCamera._align_incoming_sdp(answer, offer)
         assert result.startswith("v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\n")
 
 
