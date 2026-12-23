@@ -967,6 +967,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Return the event that is set once the session's incoming_call push arrives."""
         return self._incoming_call_events.setdefault(session_id, asyncio.Event())
 
+    def has_call_status(self, event_type: str, session_id: str) -> bool:
+        """Whether the session has already delivered the named status push."""
+        return f"{event_type}:{session_id}" in self._seen_status_pushes
+
     def _is_duplicate_status_push(self, event_type: str, extra_params: dict[str, Any]) -> bool:
         """Return True if this status push was already processed, else record it.
 

@@ -1,4 +1,4 @@
-"""WebSocket API for the BTicino Intercom call history.
+"""WebSocket API for the BTicino Intercom cards.
 
 The Lovelace card needs the call log as data - who called, when, and whether
 the call was answered - which a Media Source listing cannot carry, so it is
@@ -13,8 +13,11 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
 from .history import IMAGE_KINDS, EventHistoryStore
@@ -33,11 +36,43 @@ WEBSOCKET_API_FLAG = f"{DOMAIN}_websocket_api_registered"
 
 @callback
 def async_register_websocket_api(hass: HomeAssistant) -> None:
-    """Register the history command, once per Home Assistant instance."""
+    """Register the card commands, once per Home Assistant instance."""
     if hass.data.get(WEBSOCKET_API_FLAG):
         return
     websocket_api.async_register_command(hass, ws_list_history)
+    websocket_api.async_register_command(hass, ws_webrtc_connected)
     hass.data[WEBSOCKET_API_FLAG] = True
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/webrtc_connected",
+        vol.Required("entity_id"): cv.entity_id,
+        vol.Required("session_id"): vol.All(str, vol.Length(min=1, max=128)),
+    }
+)
+@callback
+def ws_webrtc_connected(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
+    """Record that a card's WebRTC media connection is up."""
+    entity_id = msg["entity_id"]
+    if not connection.user.permissions.check_entity(entity_id, POLICY_CONTROL):
+        connection.send_error(msg["id"], "unauthorized", "Camera control access denied")
+        return
+
+    from homeassistant.components.camera import get_camera_from_entity_id
+
+    from .camera import BticinoWebRTCCamera
+
+    try:
+        camera = get_camera_from_entity_id(hass, entity_id)
+    except HomeAssistantError:
+        connection.send_error(msg["id"], "not_found", "BTicino camera not found")
+        return
+    if not isinstance(camera, BticinoWebRTCCamera):
+        connection.send_error(msg["id"], "not_found", "BTicino camera not found")
+        return
+    camera.async_webrtc_connected(msg["session_id"])
+    connection.send_result(msg["id"])
 
 
 @websocket_api.websocket_command(
