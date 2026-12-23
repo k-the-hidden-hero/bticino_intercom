@@ -878,6 +878,14 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             return True
         return self._signaling_session_id is not None and sig_session_id != self._signaling_session_id
 
+    def _can_retry_incoming_answer(self, call: dict[str, Any], session_id: str) -> bool:
+        """Check that the rejected answer still belongs to the current ring and browser."""
+        return (
+            self._ha_session_id == session_id
+            and self.coordinator.active_call is call
+            and call.get("session_id") not in self._ended_sessions
+        )
+
     async def _terminate(self, sig_session_id: str) -> None:
         """Terminate one of this camera's signaling sessions."""
         self._ended_sessions.append(sig_session_id)
@@ -1014,6 +1022,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 error_msg = error.get("message", event_type) if error else event_type
                 _LOGGER.warning("Signaling event %s: %s", event_type, error_msg)
                 # The device already dropped the session — no answer is coming.
+                if sig_session_id:
+                    self._ended_sessions.append(sig_session_id)
                 self._cancel_answer_watchdog()
                 send_message(WebRTCError(code=event_type, message=error_msg))
 
@@ -1072,16 +1082,42 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 )
                 answer_sdp = self.convert_offer_to_answer_sdp(answer_sdp)
                 ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
+                if ack and (ack.get("error") or {}).get("code") == 2:
+                    # Renew the signaling token on the same connection. The SDK
+                    # waits for the subscribe ack and preserves push sessions.
+                    if self._can_retry_incoming_answer(answer_call, session_id):
+                        _LOGGER.info("Incoming answer rejected its access token; resubscribing once")
+                        await self._signaling.resubscribe()
+                    if not self._can_retry_incoming_answer(answer_call, session_id):
+                        if self._ha_session_id == session_id and call_session not in self._ended_sessions:
+                            send_message(WebRTCError(code="call_ended", message="Incoming call has ended"))
+                        return
+                    ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
                 if ack and ack.get("error"):
-                    error = ack["error"]
-                    send_message(WebRTCError(code="answer_refused", message=str(error.get("message", error))))
+                    if self._ha_session_id == session_id and call_session not in self._ended_sessions:
+                        error = ack["error"]
+                        send_message(WebRTCError(code="answer_refused", message=str(error.get("message", error))))
                     return
                 if self._ha_session_id != session_id:
                     # Closed while the answer awaited its ack: the device took a
                     # call nobody is listening to, so hang it up.
                     await self._terminate(call_session)
                     return
+                if call_session in self._ended_sessions:
+                    return
                 self._answered_call_session = call_session
+                # Our own successful answer may clear the ring, but must never
+                # mark a replacement ring from the same unit as answered.
+                current_call = self.coordinator.active_call
+                if (
+                    current_call
+                    and current_call.get("module_id") == self._module_id
+                    and current_call.get("session_id") != call_session
+                ):
+                    await self._terminate(call_session)
+                    if self._ha_session_id == session_id:
+                        send_message(WebRTCError(code="call_ended", message="Incoming call has ended"))
+                    return
                 self.coordinator.mark_call_answered(self._module_id)
 
                 self._incoming_candidate_mlines = browser_to_device_ice
@@ -1131,7 +1167,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
 
         except Exception as err:
             _LOGGER.exception("Failed to handle WebRTC offer")
-            send_message(WebRTCError(code="offer_failed", message=str(err)))
+            if self._ha_session_id == session_id:
+                send_message(WebRTCError(code="offer_failed", message=str(err)))
 
     async def _release_stale_session(self) -> None:
         """Terminate a session this camera left behind on an earlier attempt.
