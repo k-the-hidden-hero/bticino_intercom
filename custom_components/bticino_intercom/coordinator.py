@@ -244,10 +244,6 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                         module_id,
                     )
                     modules_data[module_id] = previous_data
-                    # If the missing module is the bridge, recover it too so the
-                    # update doesn't fail on a transient partial topology.
-                    if bridge_module is None and MAC_ADDRESS_PATTERN.match(module_id):
-                        self._main_device_id = module_id
 
             if bridge_module is None and self._main_device_id not in modules_data:
                 # No intercom module in this home: keep the old rule, the first
