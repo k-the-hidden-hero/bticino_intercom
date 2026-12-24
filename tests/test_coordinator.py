@@ -1293,6 +1293,12 @@ def _netatmo_camera(module_type: str = "NOC") -> dict:
     return {"id": NETATMO_CAMERA_MAC, "type": module_type, "name": "Garden", "wifi_strength": 40}
 
 
+_SMOKE_DETECTORS = {
+    mac: {"id": mac, "type": "NSD", "name": f"Smoke detector {mac[-1]}", "firmware_revision": 205}
+    for mac in ("70:ee:50:aa:00:01", "70:ee:50:aa:00:02", "70:ee:50:aa:00:03")
+}
+
+
 class TestBridgeSelection:
     """The bridge is the intercom's, even when a Netatmo camera comes first (#126, #135)."""
 
@@ -1348,6 +1354,35 @@ class TestBridgeSelection:
             coordinator,
             {NETATMO_CAMERA_MAC: _netatmo_camera(), EXTERNAL_UNIT_ID: mock_modules_data[EXTERNAL_UNIT_ID]},
         )
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_smoke_detectors_listed_first_are_not_the_bridge(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """Netatmo smoke detectors have MAC ids too, and are not the bridge (#149)."""
+        coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+        coordinator._main_device_id = None
+        _arm_topology(coordinator, {**_SMOKE_DETECTORS, NETATMO_CAMERA_MAC: _netatmo_camera(), **mock_modules_data})
+
+        await coordinator._async_update_data()
+
+        assert coordinator.main_device_id == BRIDGE_MAC
+
+    async def test_bridge_and_netatmo_modules_missing_together_keep_the_bridge(
+        self, coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+    ) -> None:
+        """A partial topology without any MAC module must not promote a smoke detector (#149)."""
+        coordinator.data = {
+            "homes": {},
+            "modules": {**mock_modules_data, **_SMOKE_DETECTORS},
+            "last_event": {},
+            "events_history": {},
+        }
+        coordinator._main_device_id = BRIDGE_MAC
+        _arm_topology(coordinator, {EXTERNAL_UNIT_ID: mock_modules_data[EXTERNAL_UNIT_ID]})
 
         await coordinator._async_update_data()
 
