@@ -361,7 +361,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._ended_sessions: deque[str] = deque(maxlen=ENDED_SESSIONS_REMEMBERED)
         # Terminate started by close_webrtc_session; the next offer waits for
         # it, so the device has its peer slot back before being asked again.
-        self._pending_terminate: asyncio.Task | None = None
+        self._pending_terminates: set[asyncio.Task[None]] = set()
         # Sessions left open when a newer stream took their place during a
         # call, by browser stream: each one ends when its own stream closes.
         self._replaced_streams: dict[str, str] = {}
@@ -892,16 +892,22 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         except Exception as err:
             _LOGGER.debug("Terminate for session %s failed: %s", sig_session_id, err)
 
-    async def _await_pending_terminate(self) -> None:
-        """Wait for the terminate a previous close started, if it is still running.
+    @callback
+    def _start_terminate(self, sig_session_id: str) -> None:
+        """Terminate a session whose stream has closed, without waiting for it."""
+        task = self.hass.async_create_task(self._terminate(sig_session_id))
+        self._pending_terminates.add(task)
+        task.add_done_callback(self._pending_terminates.discard)
 
-        Every offer that arrives meanwhile waits for it, and the wait is
-        shielded: an offer cancelled while waiting must not cancel the
-        terminate and leak the slot.
+    async def _await_pending_terminates(self) -> None:
+        """Wait for the terminates that earlier closes started, if any still runs.
+
+        Every offer that arrives meanwhile waits for them. An offer cancelled
+        while waiting must not cancel a terminate and leak the slot, and
+        asyncio.wait leaves the tasks it waits for running.
         """
-        task = self._pending_terminate
-        if task is not None and not task.done():
-            await asyncio.shield(task)
+        if self._pending_terminates:
+            await asyncio.wait(self._pending_terminates)
 
     async def async_handle_web_rtc_offer(self, offer_sdp: str) -> str | None:
         """Handle a sync WebRTC offer (used by go2rtc proxy).
@@ -968,7 +974,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         try:
             # The 2026.11 talk button closes the stream and re-offers at once;
             # the closed session has to be gone before we ask for a new one.
-            await self._await_pending_terminate()
+            await self._await_pending_terminates()
 
             # Ensure signaling is connected with a fresh token
             await self._signaling.ensure_connected()
@@ -1368,7 +1374,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         if session_id != self._ha_session_id:
             if replaced_session := self._replaced_streams.pop(session_id, None):
                 _LOGGER.info("Closing replaced WebRTC session (signaling_session=%s)", replaced_session)
-                self._pending_terminate = self.hass.async_create_task(self._terminate(replaced_session))
+                self._start_terminate(replaced_session)
                 return
             # A stream this camera no longer serves: its session was already
             # released when the newer one started.
@@ -1388,7 +1394,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._pending_candidates.clear()
         self._signaling_session_id = None
         if signaling_session_id:
-            self._pending_terminate = self.hass.async_create_task(self._terminate(signaling_session_id))
+            self._start_terminate(signaling_session_id)
 
     async def async_will_remove_from_hass(self) -> None:
         """Give the device its peer slots back when the integration is unloaded.
@@ -1398,7 +1404,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._ha_session_id = None
         self._cancel_answer_watchdog()
         self._cancel_unmute_task()
-        await self._await_pending_terminate()
+        await self._await_pending_terminates()
         sessions = [*self._replaced_streams.values(), self._signaling_session_id]
         self._replaced_streams.clear()
         self._signaling_session_id = None

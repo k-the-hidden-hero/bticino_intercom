@@ -1,5 +1,6 @@
 """Tests for the BTicino WebRTC camera entity."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -816,6 +817,35 @@ async def test_a_second_viewer_does_not_strand_the_answered_call(hass, mock_setu
     camera.close_webrtc_session("tablet")
     await hass.async_block_till_done()
     assert [call.args[0] for call in signaling.send_terminate.await_args_list] == ["sess_incoming", "sess_live"]
+
+
+async def test_a_new_offer_waits_for_every_stream_that_closed(hass, mock_setup_entry):
+    """Two streams close together: each one still holds its slot until its terminate is out."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone", [].append)
+    await _open_live_view(camera, signaling, "tablet", "sess_live")
+    camera.coordinator._active_call = None
+    released = {"sess_incoming": asyncio.Event(), "sess_live": asyncio.Event()}
+
+    async def terminate(session_id: str) -> None:
+        await released[session_id].wait()
+
+    signaling.send_terminate = AsyncMock(side_effect=terminate)
+    signaling.send_offer = AsyncMock(return_value="sess_next")
+
+    camera.close_webrtc_session("phone")
+    camera.close_webrtc_session("tablet")
+    offer = hass.async_create_task(camera.async_handle_async_webrtc_offer(_OFFER_SDP, "next", [].append))
+
+    released["sess_live"].set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    signaling.send_offer.assert_not_called()
+
+    released["sess_incoming"].set()
+    await offer
+    signaling.send_offer.assert_awaited_once()
+    camera._cancel_answer_watchdog()
 
 
 async def test_unloading_ends_the_open_sessions_before_disconnecting(hass, mock_setup_entry):
