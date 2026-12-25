@@ -382,8 +382,10 @@ def _install_history(hass, entry, tmp_path, events: list[dict]) -> None:
     store.list_events.side_effect = lambda *, limit=None, module_id=None: [
         e for e in events if module_id is None or e["module_id"] == module_id
     ][:limit]
+    store.has_photo.side_effect = lambda eid: (tmp_path / f"{eid}.jpg").exists()
+    store.get_event.side_effect = lambda eid: next((e for e in events if e["event_id"] == eid), None)
     store.resolve_image_path.side_effect = lambda eid, _kind: tmp_path / f"{eid}.jpg"
-    hass.data[DOMAIN][entry.entry_id]["history"] = store
+    hass.data[DOMAIN][entry.entry_id]["coordinator"].history = store
 
 
 async def test_poster_uses_bridge_keyed_calls_for_the_only_external_unit(
@@ -695,3 +697,21 @@ async def test_closing_during_candidate_flush_starts_no_unmute_task(hass, mock_s
     await hass.async_block_till_done()
     assert camera._viewer is None
     signaling.send_player.assert_not_awaited()
+
+
+async def test_the_snapshot_camera_never_shows_the_visitor_before(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, tmp_path
+) -> None:
+    """A call without a photo shows a picture that says so."""
+    camera = next(
+        entity
+        for entity in hass.data["entity_components"]["camera"].entities
+        if str(entity.unique_id).endswith("_last_snapshot")
+    )
+    before = {"event_id": "before", "module_id": BRIDGE_MAC}
+    _install_history(hass, mock_setup_entry, tmp_path, [before])
+    assert await camera.async_camera_image() == b"before"
+
+    _install_history(hass, mock_setup_entry, tmp_path, [{"event_id": "now", "module_id": BRIDGE_MAC}, before])
+    (tmp_path / "now.jpg").unlink()
+    assert (await camera.async_camera_image()).startswith(b"\x89PNG")

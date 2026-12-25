@@ -140,7 +140,7 @@ async def test_history_disabled_skips_recording(
     mock_signaling_client: AsyncMock,
     enable_custom_integrations: None,
 ) -> None:
-    """With history disabled via options, no store is created and pushes are ignored."""
+    """With history disabled via options pushes are ignored, and the photos taken before still expire."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="No history",
@@ -158,6 +158,7 @@ async def test_history_disabled_skips_recording(
         patch("custom_components.bticino_intercom.SignalingClient", return_value=mock_signaling_client),
         patch("custom_components.bticino_intercom.Store") as mock_store_cls,
         patch("custom_components.bticino_intercom.history.Store") as mock_history_store_cls,
+        patch.object(EventHistoryStore, "async_apply_retention", AsyncMock(return_value=0)) as retention,
     ):
         for cls in (mock_store_cls, mock_history_store_cls):
             cls.return_value.async_load = AsyncMock(return_value=None)
@@ -166,6 +167,7 @@ async def test_history_disabled_skips_recording(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
+    retention.assert_awaited_once()
     assert hass.data[DOMAIN][entry.entry_id]["history"] is None
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     assert coordinator.history is None

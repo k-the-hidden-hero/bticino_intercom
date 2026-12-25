@@ -67,7 +67,7 @@ class BticinoCommandEntity(BticinoEntity):
                 state=state,
                 timezone=self.hass.config.time_zone,
             )
-        except (PyBticinoException, ValueError) as err:
+        except PyBticinoException as err:
             raise self._error("command_failed", error=str(err)) from err
 
 
@@ -100,16 +100,14 @@ class BticinoConfigEntity(BticinoEntity):
         """Write the setting and show it at once, or raise the reason it did not go through."""
         coordinator = self.coordinator
         try:
-            result = await coordinator.account.async_set_module_configs(
+            await coordinator.account.async_set_module_configs(
                 home_id=coordinator.home_id,
                 module_id=self._module_id,
                 module_type=self._module["type"],
                 configs={self._config_key: values},
             )
-        except (PyBticinoException, ValueError) as err:
+        except PyBticinoException as err:
             raise self._error("command_failed", error=str(err)) from err
-        if result.get("status") != "ok":
-            raise self._error("command_failed", error=str(result))
 
         configs = coordinator.data["configs"]
         module = {**configs.get(self._module_id, {}), self._config_key: {**self._config, **values}}

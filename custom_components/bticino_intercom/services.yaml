@@ -2,6 +2,12 @@ reject_call:
   name: Reject Call
   description: Reject the active incoming call, terminating it for all devices.
   fields:
+    session_id:
+      name: Session ID
+      description: The call to reject, as the bticino_intercom_call event names it. Defaults to the latest ring.
+      required: false
+      selector:
+        text:
     entry_id:
       name: Config Entry ID
       description: The config entry to reject the call for. Defaults to the first entry.

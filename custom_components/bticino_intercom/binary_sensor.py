@@ -76,16 +76,14 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
         module_data = coordinator.data.get("modules", {}).get(module_id, {})
         entity_name = module_data.get("name")
 
-        self._associated_lock_ids: list[str] = []
         found_locks_data: list[dict[str, Any]] = []
 
         if self._bridge_id:
-            for other_module_id, other_module_data in coordinator.data.get("modules", {}).items():
+            for other_module_data in coordinator.data.get("modules", {}).values():
                 if (
                     other_module_data.get("bridge") == self._bridge_id
                     and get_module_subtype(other_module_data) == SUBTYPE_DOORLOCK
                 ):
-                    self._associated_lock_ids.append(other_module_id)
                     found_locks_data.append(other_module_data)
 
         if (not entity_name or entity_name == module_id) and len(found_locks_data) == 1:
@@ -101,9 +99,10 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
 
     @property
     def available(self) -> bool:
-        """Return True if entity is available."""
-        if not self.coordinator.last_update_success:
-            return False
+        """Return True if the unit is reachable, as far as the last good poll knows.
+
+        The ring comes by push, so it does not matter that the polls fail.
+        """
         return self._attr_available
 
     @property
@@ -164,8 +163,8 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
         if data["type"] == "ring":
             self._ringing = {"session_id": session_id} if session_id else {}
         elif data["type"] == "snapshot" and self._ringing.get("session_id") == session_id:
-            # Only now can the camera entities serve the photo.
-            self._ringing |= {key: data[key] for key in ("snapshot_url", "vignette_url") if data.get(key)}
+            photo = {key: data[key] for key in ("snapshot_url", "vignette_url") if data[key]}
+            self._ringing |= {**photo, "stored": data["stored"]}
         else:
             return
         self.async_write_ha_state()

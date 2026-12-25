@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from pybticino import AsyncAccount, SignalingClient, WebsocketClient
 from pybticino.exceptions import ApiError, AuthError
 
-from .auth import async_with_auth_retry
+from .auth import async_with_reauth
 from .const import (
     CALL_SENSOR_TIMEOUT,
     CLOSED_SESSION_DEDUP_WINDOW,
@@ -36,14 +36,12 @@ from .const import (
     EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
     EVENT_TYPE_TERMINATED,
-    HISTORY_DEFAULT_RETENTION_DAYS,
-    OPT_HISTORY_RETENTION_DAYS,
     SIGNAL_CALL_RECEIVED,
     STATUS_PUSH_DEDUP_WINDOW,
     SUBTYPE_EXTERNAL_UNIT,
     UPDATE_INTERVAL,
 )
-from .history import EventHistoryStore
+from .history import IMAGE_KINDS, EventHistoryStore, get_history_options, is_photo
 from .utils import get_bnc3_ids, get_module_subtype
 
 # After this many consecutive transient API failures, raise UpdateFailed
@@ -56,6 +54,9 @@ TOPOLOGY_REFRESH_INTERVAL = timedelta(hours=1)
 # How many calls answered here are remembered. A handful covers every call whose
 # last push can still arrive.
 TAKEN_SESSIONS_REMEMBERED = 16
+# Some bridges never say that a call answered on a phone is over. None of the
+# calls in our logs lasted this long.
+ANSWERED_ELSEWHERE_SECONDS = 300
 
 # The bridge's module id is its MAC address. A Netatmo camera or sensor in the
 # same home (NACamera, NOC, NDB, NSD...) has a MAC id too, and the topology may
@@ -86,6 +87,18 @@ def _find_intercom_bridge(modules: list[Any]) -> Any | None:
     for module_obj in mac_modules:
         if not is_netatmo_module(module_obj.raw_data or {}):
             return module_obj
+    return None
+
+
+def _find_picture(steps: list[dict[str, Any]], session_id: str, kind: str) -> str | None:
+    """Return the address of a polled call's picture, unless it has expired."""
+    now = datetime.now(UTC).timestamp()
+    for step in steps:
+        picture = step.get(kind) or {}
+        if step.get("session_id") not in (None, session_id) or (picture.get("expires_at") or now) < now:
+            continue
+        if url := picture.get("url"):
+            return url
     return None
 
 
@@ -125,11 +138,15 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         }
         self.home_id: str = entry.data["home_id"]
         self._home_name = None
-        self._normalized_home_name = None
         self._main_device_id = None
         self._last_ws_message_time: datetime | None = None
         self._consecutive_transient_errors = 0
         self._topology_fetched_at: datetime | None = None
+        # The modules that got their entities when the entry was set up.
+        self._known_modules: set[str] | None = None
+        # The relays for the video, as the cloud lists them. None until read.
+        self.turn_servers: list[dict[str, Any]] | None = None
+        self._backfill_task: asyncio.Task | None = None
         # Calls not over yet, by the unit that rings; the latest is the last.
         self._active_calls: dict[str, dict[str, Any]] = {}
         # Sessions of the calls a camera of ours took. Kept after the call: the
@@ -161,21 +178,16 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         return self._home_name or "unknown"
 
     @property
-    def normalized_home_name(self) -> str:
-        """Return the normalized home name."""
-        if not self._normalized_home_name and self._home_name:
-            self._normalized_home_name = self._home_name.lower().replace(" ", "_")
-        return self._normalized_home_name or "unknown"
-
-    @property
     def active_call(self) -> dict[str, Any] | None:
         """Return the latest call that is not over, or None."""
         return next(reversed(self._active_calls.values()), None)
 
-    @property
-    def ringing_call(self) -> dict[str, Any] | None:
-        """Return the latest call nobody talks on yet, or None."""
-        return next((call for call in reversed(self._active_calls.values()) if not call.get("answered")), None)
+    def ringing_call(self, session_id: str | None = None) -> dict[str, Any] | None:
+        """Return the call nobody talks on yet: the named one, or else the latest."""
+        for call in reversed(self._active_calls.values()):
+            if not call.get("answered") and session_id in (None, call.get("session_id")):
+                return call
+        return None
 
     async def async_shutdown(self) -> None:
         """Stop the ring timers with the coordinator."""
@@ -185,15 +197,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         await super().async_shutdown()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Recover API-rejected tokens once, preserving upstream polling behavior."""
-        try:
-            return await async_with_auth_retry(
-                self.hass, self.entry, self.account.auth_handler, self._async_update_data_once
-            )
-        except (ApiError, AuthError) as err:
-            raise UpdateFailed(f"Authentication service unavailable: {err}") from err
+        """Poll the cloud, and start reauth when it refuses the password."""
+        return await async_with_reauth(self.hass, self.entry, self._async_poll)
 
-    async def _async_update_data_once(self) -> dict[str, Any]:
+    async def _async_poll(self) -> dict[str, Any]:
         """Fetch data from the API, register devices, and return the combined data."""
         _LOGGER.debug("Coordinator: Starting data update")
         homes_data = {}
@@ -234,8 +241,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             homes_data[self.home_id] = selected_home_obj.raw_data
             self._home_name = selected_home_obj.raw_data.get("name") or self._home_name
 
+            # A topology carries no states. They come from the last poll, until
+            # the status below brings the new ones: it can fail on its own.
+            previous_modules = self.data.get("modules", {})
             for module_obj in selected_home_obj.modules:
-                modules_data[module_obj.id] = module_obj.raw_data
+                modules_data[module_obj.id] = {**previous_modules.get(module_obj.id, {}), **module_obj.raw_data}
             bridge_module = _find_intercom_bridge(selected_home_obj.modules)
             if bridge_module is not None:
                 _LOGGER.debug("Found bridge module with MAC ID: %s", bridge_module.id)
@@ -247,7 +257,6 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             # "unavailable" until a full topology happens to come back — keep
             # the last-known data so the entity stays available with its last
             # state, matching how the mobile app behaves.
-            previous_modules = self.data.get("modules", {})
             for module_id, previous_data in previous_modules.items():
                 if module_id not in modules_data:
                     _LOGGER.warning(
@@ -279,12 +288,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             # Store the bridge module ID as our main device ID. When the bridge
             # was carried forward from previous data (absent in this partial
             # topology) bridge_module is None but _main_device_id already holds
-            # the recovered id, and bridge_raw comes from the kept module data.
+            # the recovered id.
             if bridge_module is not None:
                 self._main_device_id = bridge_module.id
-            bridge_raw = (
-                bridge_module.raw_data if bridge_module is not None else modules_data.get(self._main_device_id, {})
-            )
 
             status = await self._async_read("status", self.account.async_get_home_status(self.home_id))
             events = await self._async_read("events", self.account.async_get_events(self.home_id, size=20))
@@ -293,15 +299,22 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 # is the only sign of an outage: count the poll as failed.
                 raise ConnectionError("neither the status nor the events could be read")
 
+            if not topology_is_fresh or self.turn_servers is None:
+                # Their passwords expire, so they are renewed with the topology.
+                turn_servers = await self._async_read("relay servers", self.account.async_get_turn_servers())
+                if turn_servers is not None:
+                    self.turn_servers = turn_servers
+
             # Update modules with status data
             for module_status_update in (status or {}).get("body", {}).get("home", {}).get("modules", []):
                 module_id = module_status_update.get("id")
-                if module_id and module_id in modules_data:
-                    for key, value in module_status_update.items():
-                        if key != "id":
-                            modules_data[module_id][key] = value
+                if module_id in modules_data:
+                    # Not every module says that it is reachable (again).
+                    known = {key: value for key, value in modules_data[module_id].items() if key != "reachable"}
+                    modules_data[module_id] = {**known, **module_status_update}
 
             # Register/Update the main device in the registry
+            bridge_raw = modules_data[self._main_device_id]
             device_registry = dr.async_get(self.hass)
             device_registry.async_get_or_create(
                 config_entry_id=self.entry.entry_id,
@@ -316,11 +329,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             if events is not None:
                 polled_events = events.get("body", {}).get("home", {}).get("events", [])
                 events_history_data = {self.home_id: polled_events}
-                try:
-                    await self._backfill_history(polled_events, modules_data)
-                except Exception:
-                    # History is a convenience; never let it fail the poll.
-                    _LOGGER.exception("Failed to backfill call history from polled events")
+                if self.history is not None and (self._backfill_task is None or self._backfill_task.done()):
+                    # Not awaited: it may have many pictures to download.
+                    self._backfill_task = self.entry.async_create_background_task(
+                        self.hass, self._backfill_history(polled_events, modules_data), f"{DOMAIN} history backfill"
+                    )
 
             final_data = {
                 "homes": homes_data,
@@ -332,19 +345,15 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             # Successful update: reset transient error counter
             self._consecutive_transient_errors = 0
+            self._reload_for_new_modules(modules_data)
             return final_data
 
-        except UpdateFailed:
+        except (UpdateFailed, AuthError):
             # Already a coordinator failure (empty topology, missing home or
-            # bridge) — don't let the generic handler re-wrap it as
-            # "Unexpected error" with a full traceback.
-            raise
-        except AuthError:
-            # The outer wrapper distinguishes credential rejection from outages.
+            # bridge), or a refused password — don't let the generic handler
+            # re-wrap it as "Unexpected error" with a full traceback.
             raise
         except (ApiError, TimeoutError, OSError, ConnectionError) as err:
-            if isinstance(err, ApiError) and err.token_rejected:
-                raise
             self._consecutive_transient_errors += 1
             # Transient errors: return last known data for the first few
             # failures to avoid flapping.  After MAX_CONSECUTIVE_TRANSIENT_ERRORS
@@ -374,16 +383,25 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             _LOGGER.exception("Unexpected error during data fetch")
             raise UpdateFailed(f"Unexpected error: {err}") from err
 
-    async def _async_read(self, what: str, request: Awaitable[dict[str, Any]]) -> dict[str, Any] | None:
-        """Return the cloud's answer, or None when it failed to give one.
+    @callback
+    def _reload_for_new_modules(self, module_ids: Iterable[str]) -> None:
+        """Set the entry up again when a module has no entities yet.
 
-        A rejected token or login still raises, for ``async_with_auth_retry``.
+        They are created at setup only, and the cloud can leave a module out of
+        its answer at that very moment. A call in progress is left alone.
         """
+        if self._known_modules is None:
+            self._known_modules = set(module_ids)
+        elif (new_modules := set(module_ids) - self._known_modules) and not self._active_calls:
+            _LOGGER.info("Reloading to add the entities of %s", ", ".join(sorted(new_modules)))
+            self._known_modules |= new_modules
+            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+
+    async def _async_read[T](self, what: str, request: Awaitable[T]) -> T | None:
+        """Return the cloud's answer, or None when it failed to give one."""
         try:
             return await request
         except ApiError as err:
-            if err.token_rejected:
-                raise
             _LOGGER.warning("Failed to read the %s of home %s: %s", what, self.home_id, err)
             return None
 
@@ -408,11 +426,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         snapshot_url: str | None = None,
         vignette_url: str | None = None,
         session_id: str | None = None,
+        stored: bool | None = None,
     ) -> None:
         """Fire a bticino_intercom_call event for frontend/automations.
 
-        ``ring`` when somebody rings, ``snapshot`` when the visitor's photo has
-        been stored, ``end`` when the call is over.
+        ``ring`` when somebody rings, ``snapshot`` when the visitor's photo is
+        there or will not come, ``end`` when the call is over. ``stored`` tells
+        whether the cameras show the photo: the call may have none, its
+        download can fail, and the history can be off.
         """
         module_name = None
         camera_entity_id = None
@@ -439,6 +460,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             data["camera_entity_id"] = camera_entity_id
         if reason:
             data["reason"] = reason
+        if stored is not None:
+            data["stored"] = stored
 
         self.hass.bus.async_fire(EVENT_CALL, data)
 
@@ -455,13 +478,17 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         or the disk: downloads and history writes run in tasks of their own.
         """
         extra_params = message.get("extra_params", {})
-        push_type = message.get("push_type", "")
+        push_type = message.get("push_type") or ""
 
         # The push WebSocket is per account: with several homes on it, every
         # entry also receives the other homes' pushes (#95).
         push_home_id = extra_params.get("home_id")
         if push_home_id and push_home_id != self.home_id:
             _LOGGER.debug("Ignoring push for another home %s (push_type=%s)", push_home_id, push_type)
+            return False
+        if push_type.startswith(NETATMO_MODULE_TYPE_PREFIX):
+            # A Netatmo doorbell in this home rings with the same event types.
+            _LOGGER.debug("Ignoring push of a Netatmo device (push_type=%s)", push_type)
             return False
 
         # --- Format A: RTC events (BNC1-rtc) ---
@@ -481,7 +508,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             return True  # The refresh that follows reads what is reachable.
 
         # --- Unknown event ---
-        _LOGGER.debug("Unhandled websocket event (push_type=%s): %s", push_type, message)
+        _LOGGER.debug("Unhandled push (push_type=%s)", push_type)
         return False
 
     # --- Calls in progress ---
@@ -489,7 +516,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
     # _active_calls holds every call that is not over yet, keyed by the unit
     # that rings (or the bridge, when the push names no unit). Every push about
     # a call names its session, and only that call is touched: two entrances
-    # can ring together.
+    # can ring together, and a unit can ring again while somebody talks.
 
     def _module_name(self, module_id: str | None) -> str | None:
         return self.data.get("modules", {}).get(module_id, {}).get("name", module_id)
@@ -508,17 +535,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Ring: record the call as open and tell the entities and the frontend."""
         module_id = call["module_id"]
         key = module_id or call["device_id"]
-        if previous := self._active_calls.get(key):
+        previous = self._active_calls.pop(key, None)
+        if previous and previous["session_id"] in self._taken_sessions:
+            # Somebody talks on it here. It goes on, out of the new ring's way.
+            self._active_calls[previous["session_id"]] = previous
+        elif previous:
             self._end_call(previous, "new_call", EVENT_TYPE_MISSED_CALL)
 
         @callback
         def ring_is_over(_now: datetime) -> None:
-            self.fire_call_timeout(key)
+            self.end_ring(call)
 
-        self._active_calls[key] = {
-            **call,
-            "cancel_timeout": async_call_later(self.hass, CALL_SENSOR_TIMEOUT, ring_is_over),
-        }
+        call["cancel_timeout"] = async_call_later(self.hass, CALL_SENSOR_TIMEOUT, ring_is_over)
+        self._active_calls[key] = call
         if module_id:
             async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, True, module_id)
         self._fire_call_event(
@@ -526,28 +555,39 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         )
 
     @callback
-    def _end_call(self, call: dict[str, Any], reason: str, event_type: str) -> None:
-        """Close a call that is over; ``event_type`` is how the history remembers it."""
-        if event_type == EVENT_TYPE_MISSED_CALL and call.get("session_id") in self._taken_sessions:
+    def _end_call(self, call: dict[str, Any], reason: str, event_type: str | None) -> None:
+        """Close a call that is over; ``event_type`` is how the history remembers it.
+
+        A call that nobody ended is missed only when nobody took it either.
+        """
+        if event_type == EVENT_TYPE_MISSED_CALL and call.get("answered"):
+            event_type = None  # The history knows it was answered, and not when it ended.
+        elif event_type == EVENT_TYPE_MISSED_CALL and call.get("session_id") in self._taken_sessions:
             event_type = EVENT_TYPE_TERMINATED  # Somebody looked at the visitor: not missed.
         self._active_calls = {key: other for key, other in self._active_calls.items() if other is not call}
         if cancel_timeout := call.get("cancel_timeout"):
             cancel_timeout()
         session_id = call.get("session_id")
         self._mark_session_closed(session_id)
-        if module_id := call.get("module_id"):
-            async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
-        self._fire_call_event("end", module_id, reason=reason, session_id=session_id)
+        self._stop_ringing(call)
+        self._fire_call_event("end", call.get("module_id"), reason=reason, session_id=session_id)
         self._close_history_event(session_id, event_type)
         _LOGGER.debug("Call %s closed (reason=%s)", session_id, reason)
+
+    @callback
+    def _stop_ringing(self, call: dict[str, Any]) -> None:
+        """Turn a call's bell off, unless its unit rings again by now."""
+        module_id = call.get("module_id")
+        if module_id and self._active_calls.get(module_id) in (None, call):
+            async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
 
     def _process_offer(self, message: dict[str, Any], extra_params: dict[str, Any]) -> bool:
         """Handle the offer an incoming call starts with."""
         session_desc = extra_params.get("data", {}).get("session_description") or {}
         device_id = extra_params.get("device_id")
         session_id = extra_params.get("session_id")
-        module_id = session_desc.get("module_id")
-        # Fall back to the bridge's MAC when the offer names no unit.
+        module_id = session_desc.get("module_id") or self._resolve_calling_module()
+        # Fall back to the bridge's MAC when it cannot be told which unit rings.
         display_id = module_id or device_id
         if not display_id:
             _LOGGER.debug("RTC event without module/device ID: %s", message)
@@ -590,7 +630,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
         if ringing:
             # Its incoming_call push came first and rang already: this adds the video.
-            self._active_calls[display_id] = {**ringing, **call}
+            ringing.update(call)
             return True
 
         self._open_call(call)
@@ -626,9 +666,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         call = self._find_call(session_id)
         if action == "rescind" and call and call.get("session_id") in self._taken_sessions:
             # The cloud tells every device that the call was taken: by us. The
-            # others stop ringing, and the call goes on here.
-            if module_id := call.get("module_id"):
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
+            # others stop ringing, and the call goes on here. When our answer
+            # fails after all, it was somebody else.
+            call["when_released"] = (action, EVENT_TYPE_ANSWERED_ELSEWHERE)
+            self._stop_ringing(call)
             return False
 
         event_type = EVENT_TYPE_ANSWERED_ELSEWHERE if action == "rescind" else EVENT_TYPE_TERMINATED
@@ -657,6 +698,22 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
     # --- The camera's side of a call ---
 
+    def latest_call_id(self, module_ids: set[str] | None = None) -> str | None:
+        """Return the latest call of these units, or of all: an open one, or the history's."""
+        for call in reversed(self._active_calls.values()):
+            if call.get("session_id") and (
+                module_ids is None or not module_ids.isdisjoint((call.get("module_id"), call.get("device_id")))
+            ):
+                return call["session_id"]
+        events = self.history.list_events() if self.history else []
+        return next((e["event_id"] for e in events if module_ids is None or e.get("module_id") in module_ids), None)
+
+    def calling_unit_name(self, call_id: str) -> str:
+        """Return the name of the unit where a call came from."""
+        event = (self.history and self.history.get_event(call_id)) or {}
+        call = self._find_call(call_id) or event
+        return str(self._module_name(call.get("module_id") or call.get("device_id") or self._main_device_id))
+
     def answerable_call(self, module_id: str | None) -> dict[str, Any] | None:
         """Return the call that rings at a unit and that nobody took yet.
 
@@ -682,9 +739,17 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
     @callback
     def release_call(self, session_id: str) -> None:
-        """Let another screen take a call that could not be answered."""
-        if session_id in self._taken_sessions:
-            self._taken_sessions.remove(session_id)
+        """Let another screen take a call that could not be answered.
+
+        Unless its ring ended while we tried: then the call is over.
+        """
+        if session_id not in self._taken_sessions:
+            return
+        self._taken_sessions.remove(session_id)
+        call = self._find_call(session_id)
+        if call and (end := call.get("when_released")):
+            self._end_call(call, *end)
+            self.async_update_listeners()
 
     def is_open(self, session_id: str) -> bool:
         """Whether the call is not over yet."""
@@ -700,8 +765,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Record that somebody talks to the visitor, and stop the ringing."""
         if call := self._find_call(session_id):
             call["answered"] = True
-            if module_id := call.get("module_id"):
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
+            self._stop_ringing(call)
         self._close_history_event(session_id, event_type)
 
     @callback
@@ -719,20 +783,33 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
     @callback
     def reject_call(self, call: dict[str, Any]) -> None:
         """End a ring that was rejected from Home Assistant."""
+        if session_id := call.get("session_id"):
+            self._taken_sessions.append(session_id)  # The cloud may still call it missed.
         self._end_call(call, "rejected", EVENT_TYPE_TERMINATED)
+        self.async_update_listeners()
 
     @callback
-    def fire_call_timeout(self, key: str) -> None:
-        """Stop the ringing when the ring is over, and end the call if nobody took it."""
-        call = self._active_calls.get(key)
-        if call is None:
-            return
-        if call.get("answered") or call.get("session_id") in self._taken_sessions:
-            _LOGGER.debug("Ring timer expired on a call in progress for %s; leaving it open", key)
-            if module_id := call.get("module_id"):
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
-            return
+    def end_ring(self, call: dict[str, Any]) -> None:
+        """Stop the bell when the ring is over, and end the call if nobody took it."""
+        if call.get("session_id") in self._taken_sessions:
+            # The screen that shows it ends it.
+            call["when_released"] = ("timeout", EVENT_TYPE_MISSED_CALL)
+            self._stop_ringing(call)
+        elif call.get("answered"):
+
+            @callback
+            def nobody_ended_it(_now: datetime) -> None:
+                self._give_up_call(call)
+
+            call["cancel_timeout"] = async_call_later(self.hass, ANSWERED_ELSEWHERE_SECONDS, nobody_ended_it)
+        else:
+            self._give_up_call(call)
+
+    @callback
+    def _give_up_call(self, call: dict[str, Any]) -> None:
+        """End a call whose end nobody reported."""
         self._end_call(call, "timeout", EVENT_TYPE_MISSED_CALL)
+        self.async_update_listeners()
 
     def _resolve_calling_module(self) -> str | None:
         """Return the external unit a status push refers to, if it can be known.
@@ -874,35 +951,36 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 "event_id": event_id,
             }
 
-        record = None
+        recording = None
         if record_history and self.history is not None and device_id:
-            record = self.history.async_record_call(
+            recording = self.history.async_record_call(
                 event_id=event_id,
                 module_id=device_id,
                 module_name=device_name,
                 event_timestamp=now_ts,
                 **photo,
             )
-        self.hass.async_create_task(self._async_publish_photo(record, session_id, module_id, photo))
+        self.hass.async_create_task(self._async_publish_photo(recording, session_id, module_id, photo))
 
     async def _async_publish_photo(
         self,
-        record: Awaitable[Any] | None,
+        recording: Awaitable[dict[str, Any]] | None,
         session_id: str | None,
         module_id: str | None,
         photo: dict[str, str | None],
     ) -> None:
-        """Store the visitor's photo, then tell the frontend that it is there."""
-        if record is not None:
-            await record
-        if not any(photo.values()):
-            return
+        """Store the visitor's photo, then tell the frontend that it is there.
+
+        A ring without one is told too: whoever waits for the photo can stop.
+        """
+        record = {} if recording is None else await recording
         last_event = self.data.get(DATA_LAST_EVENT) or {}
         if last_event.get("type") == EVENT_TYPE_INCOMING_CALL and last_event.get("session_id") == session_id:
             self.data[DATA_LAST_EVENT] = {**last_event, **photo}
-            self.async_update_listeners()
+        self.async_update_listeners()
         if module_id:
-            self._fire_call_event("snapshot", module_id, session_id=session_id, **photo)
+            stored = is_photo(record.get("snapshot_file"))
+            self._fire_call_event("snapshot", module_id, session_id=session_id, stored=stored, **photo)
 
     def _update_last_event(
         self,
@@ -926,9 +1004,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         }
 
     @callback
-    def _close_history_event(self, event_id: str | None, event_type: str) -> None:
+    def _close_history_event(self, event_id: str | None, event_type: str | None) -> None:
         """Close the history record for the given session id."""
-        if self.history is None or not event_id:
+        if self.history is None or not event_id or not event_type:
             return
         self.hass.async_create_task(self.history.async_close_call(event_id=event_id, event_type=event_type))
 
@@ -939,42 +1017,58 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         push, so a ring during a WebSocket outage shows up in the last-event
         sensor (from polling) while the cameras keep serving the previous
         call's image. Polled call events carry the same ``session_id`` the
-        push path keys records on, so calls that did arrive by push are
-        skipped rather than duplicated.
+        push path keys records on, so a call that did arrive by push is not
+        recorded twice: it only gets the photo that could not be downloaded
+        then. Calls beyond the history's limits are left out, or each poll
+        would bring back what the retention deleted.
         """
         if self.history is None:
             return
-        retention_days = self.entry.options.get(OPT_HISTORY_RETENTION_DAYS, HISTORY_DEFAULT_RETENTION_DAYS)
-        cutoff = datetime.now(UTC).timestamp() - float(retention_days) * 86400
-        for event in events:
-            module_id = event.get("module_id")
-            for sub in event.get("subevents") or []:
-                if sub.get("type") not in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_MISSED_CALL):
-                    continue
-                session_id = sub.get("session_id")
-                timestamp = event.get("time") or sub.get("time")
-                if not session_id or not module_id or not timestamp or timestamp < cutoff:
-                    continue
-                if self.history.get_event(session_id) is not None:
-                    continue
-                await self.history.async_record_call(
-                    event_id=session_id,
-                    module_id=module_id,
-                    module_name=modules.get(module_id, {}).get("name", module_id),
-                    snapshot_url=(sub.get("snapshot") or {}).get("url"),
-                    vignette_url=(sub.get("vignette") or {}).get("url"),
-                    event_timestamp=int(timestamp),
-                )
-                await self.history.async_close_call(
-                    event_id=session_id,
-                    event_type=(
-                        EVENT_TYPE_ANSWERED_ELSEWHERE
-                        if sub["type"] == EVENT_TYPE_ACCEPTED_CALL
-                        else EVENT_TYPE_MISSED_CALL
-                    ),
-                    ended_at=int(sub.get("time") or timestamp),
-                )
-                _LOGGER.info("Backfilled call %s from polled events (push not received)", session_id)
+        _enabled, retention_days, max_events = get_history_options(self.entry.options)
+        now = datetime.now(UTC).timestamp()
+        calls = [
+            (event.get("time") or step.get("time") or 0, event, step)
+            for event in events
+            for step in event.get("subevents") or []
+            if step.get("type") in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_MISSED_CALL)
+            and step.get("session_id")
+            and event.get("module_id")
+        ]
+        calls.sort(key=lambda call: call[0], reverse=True)
+        try:
+            for timestamp, event, step in calls[:max_events]:
+                if timestamp >= now - retention_days * 86400:
+                    await self._backfill_call(event, step, int(timestamp), modules)
+        except Exception:
+            _LOGGER.exception("Failed to backfill call history from polled events")
+
+    async def _backfill_call(
+        self, event: dict[str, Any], last_step: dict[str, Any], timestamp: int, modules: dict[str, Any]
+    ) -> None:
+        """Record one polled call, or give a recorded one the photo it lacks."""
+        session_id = last_step["session_id"]
+        # The pictures may be on the ring, and not on the step that ended it.
+        photo = {f"{kind}_url": _find_picture(event["subevents"], session_id, kind) for kind in IMAGE_KINDS}
+        known = self.history.get_event(session_id) is not None
+        if known and (self.history.has_photo(session_id) or not photo["snapshot_url"]):
+            return
+        module_id = event["module_id"]
+        await self.history.async_record_call(
+            event_id=session_id,
+            module_id=module_id,
+            module_name=modules.get(module_id, {}).get("name", module_id),
+            event_timestamp=timestamp,
+            **photo,
+        )
+        if known:
+            return
+        answered = last_step["type"] == EVENT_TYPE_ACCEPTED_CALL
+        await self.history.async_close_call(
+            event_id=session_id,
+            event_type=EVENT_TYPE_ANSWERED_ELSEWHERE if answered else EVENT_TYPE_MISSED_CALL,
+            ended_at=int(last_step.get("time") or timestamp),
+        )
+        _LOGGER.info("Backfilled call %s from polled events (push not received)", session_id)
 
     def _mark_session_closed(self, session_id: str | None) -> None:
         """Record session_id as recently closed (for terminate/rescind dedup).
@@ -1055,11 +1149,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
     async def _handle_websocket_message(self, message: dict[str, Any]) -> None:
         """Handle incoming WebSocket messages."""
         self._last_ws_message_time = datetime.now(UTC)
-        _LOGGER.debug("Coordinator: _handle_websocket_message called with: %s", message)
         if await self._process_websocket_event(message):
             # Notify listeners immediately with the data updated by the event.
             # Not async_set_updated_data: it cancels the refresh debouncer, so
             # the request below would poll the API once per push (#106).
             self.async_update_listeners()
-            # The next push must not wait for the cloud to answer this.
-            self.hass.async_create_task(self.async_request_refresh())
+            # A ring brings many pushes. When the cloud is failing, the polls
+            # they ask for would use up the tolerated failures in seconds, and
+            # the lock would be unavailable with the visitor at the door.
+            if not 0 < self._consecutive_transient_errors < MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                # The next push must not wait for the cloud to answer this.
+                self.hass.async_create_task(self.async_request_refresh())

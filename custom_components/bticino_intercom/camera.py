@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -20,7 +20,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import utc_from_timestamp, utcnow
-from pybticino import AsyncAccount, PyBticinoException, SessionHandler, SignalingClient
+from pybticino import PyBticinoException, SessionHandler, SignalingClient
 from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
 
 try:  # Home Assistant 2026.11 and later
@@ -28,15 +28,13 @@ try:  # Home Assistant 2026.11 and later
 except ImportError:  # older releases have no native two-way audio
     CameraEntityCapabilities = None
 
-from .const import DOMAIN, IMAGE_CACHE_SECONDS, SUBTYPE_EXTERNAL_UNIT
+from .const import DOMAIN, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
+from .history import draw_placeholder
 from .utils import format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
-
-# How long to cache the image locally after fetching (seconds)
-# Prevents re-downloading the same image repeatedly between coordinator updates
 
 # How long to wait for the device SDP answer before giving the peer slot back.
 # An offer the device never answers keeps a slot allocated on the device until
@@ -52,6 +50,15 @@ CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
 # How long an answered call waits for the incoming_call push and the browser's
 # media connection. Some devices (#137) and clients never report one of them.
 INCOMING_CALL_WAIT_SECONDS = 5
+
+# Home Assistant's player answers every error by opening the stream again after a
+# second. A view that was ended on purpose stays closed for this long, or two
+# screens would keep taking the video from each other.
+REOPEN_BLOCK = timedelta(seconds=3)
+
+# The visitor's photo comes in about a second. A screen that asks for it when
+# the bell rings waits this long, then is told that there is none.
+PHOTO_WAIT_SECONDS = 2
 
 
 @dataclass
@@ -93,7 +100,6 @@ async def async_setup_entry(
         _LOGGER.warning("No bridge device ID found, cannot set up cameras.")
         return
 
-    account: AsyncAccount = hass.data[DOMAIN][entry.entry_id]["account"]
     signaling_client: SignalingClient = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
     entities: list[Camera] = [BticinoSnapshotCamera(coordinator)]
@@ -108,7 +114,6 @@ async def async_setup_entry(
         entities.append(
             BticinoWebRTCCamera(
                 coordinator,
-                account,
                 signaling_client,
                 module_id=mid,
                 module_name=mdata.get("name", mid),
@@ -117,12 +122,66 @@ async def async_setup_entry(
 
     # Call Home rings the indoor monitor: same offer as any other camera, but
     # addressed to the bridge's own module id instead of an external unit.
-    entities.append(BticinoCallHomeCamera(coordinator, account, signaling_client))
+    entities.append(BticinoCallHomeCamera(coordinator, signaling_client))
 
     async_add_entities(entities)
 
 
-class BticinoBaseEventCamera(BticinoEntity, Camera):
+class _VisitorCamera(BticinoEntity, Camera):
+    """A camera whose still picture is the visitor of the latest call."""
+
+    # The call the picture shows, and whether its photo is there.
+    _picture: tuple[str | None, bool] = (None, False)
+
+    def _calling_module_ids(self) -> set[str] | None:
+        """Return the units whose calls this camera shows; None for all of them."""
+        return None
+
+    def _latest_picture(self) -> tuple[str | None, bool]:
+        """Return the latest call, and whether its photo is there."""
+        call_id = self.coordinator.latest_call_id(self._calling_module_ids())
+        history = self.coordinator.history
+        return call_id, bool(call_id and history and history.has_photo(call_id))
+
+    async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
+        """Return the visitor's photo, or a picture that says that there is none.
+
+        Never the photo of an earlier call: it would show the wrong visitor.
+        It is read from the disk, because the cloud's addresses expire.
+        """
+        call_id, has_photo = self._latest_picture()
+        if call_id is None:
+            return None
+        deadline = self.hass.loop.time() + PHOTO_WAIT_SECONDS
+        while not has_photo and self.coordinator.is_waiting(call_id) and self.hass.loop.time() < deadline:
+            await asyncio.sleep(0.1)
+            call_id, has_photo = self._latest_picture()
+        if has_photo and (path := self.coordinator.history.resolve_image_path(call_id, "snapshot")):
+            try:
+                return await self.hass.async_add_executor_job(path.read_bytes)
+            except OSError as err:
+                _LOGGER.debug("Could not read the photo of the latest call: %s", err)
+        return await self.hass.async_add_executor_job(draw_placeholder, self.coordinator.calling_unit_name(call_id))
+
+    async def async_added_to_hass(self) -> None:
+        """Remember what the picture shows from the start."""
+        await super().async_added_to_hass()
+        self._picture = self._latest_picture()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Change the picture's address when it shows something else.
+
+        A frontend loads it again only then, and the ring comes before the photo.
+        """
+        picture = self._latest_picture()
+        if picture != self._picture:
+            self._picture = picture
+            self.async_update_token()
+        super()._handle_coordinator_update()
+
+
+class BticinoBaseEventCamera(_VisitorCamera):
     """Base class for cameras showing the latest event image."""
 
     _attr_entity_registry_enabled_default = True  # Changed to True
@@ -143,9 +202,6 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
         self._image_url: str | None = None
         self._image_expires_at: datetime | None = None
         self._event_time: datetime | None = None
-        self._cached_image: bytes | None = None
-        self._cached_image_time: datetime | None = None
-        self._last_event_module_name: str | None = None
         self._update_state()  # Initial update
 
     @property
@@ -153,7 +209,7 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
         """Return True if the coordinator succeeded and we have something to show."""
         if not self.coordinator.last_update_success:
             return False
-        if self._image_url is not None or self._cached_image is not None:
+        if self._image_url is not None:
             return True
         last_event = self.coordinator.data.get("last_event")
         return bool(last_event and last_event.get("type"))
@@ -171,13 +227,8 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        old_url = self._image_url
-        old_module = self._last_event_module_name
         self._update_state()
-        if self._image_url != old_url or self._last_event_module_name != old_module:
-            self._cached_image = None
-            self._cached_image_time = None
-        self.async_write_ha_state()
+        super()._handle_coordinator_update()
 
     def _extract_image_from_event(self, event: dict) -> tuple[str | None, int | float | None, int | float | None]:
         """Extract image URL, expiry, and event time from an event dict.
@@ -207,8 +258,8 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
 
         return None, None, event_time_ts
 
-    def _update_state_internal(self) -> None:
-        """Update internal state variables from coordinator data."""
+    def _update_state(self) -> None:
+        """Update internal state from coordinator data."""
         image_url = None
         expires_at_ts = None
         event_time_ts = None
@@ -216,8 +267,6 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
         last_event = self.coordinator.data.get("last_event")
         if last_event:
             image_url, expires_at_ts, event_time_ts = self._extract_image_from_event(last_event)
-            # Store the module name for voice-only placeholder generation
-            self._last_event_module_name = last_event.get("module_name")
 
         # Only fall back to API event history if there's no active/recent call.
         # When a call is active, showing an old snapshot from a different
@@ -238,53 +287,6 @@ class BticinoBaseEventCamera(BticinoEntity, Camera):
             utc_from_timestamp(event_time_ts) if isinstance(event_time_ts, int | float) and event_time_ts > 0 else None
         )
 
-    def _update_state(self) -> None:
-        """Update internal state from coordinator data."""
-        self._update_state_internal()
-
-    async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
-        """Return bytes of camera image from local history store.
-
-        Images are downloaded to disk when the incoming_call push arrives,
-        so we always read locally — never from Azure SAS URLs (which expire).
-        """
-        now = utcnow()
-
-        if (
-            self._cached_image is not None
-            and self._cached_image_time is not None
-            and (now - self._cached_image_time).total_seconds() < IMAGE_CACHE_SECONDS
-        ):
-            return self._cached_image
-
-        return await self._read_from_history()
-
-    async def _read_from_history(self) -> bytes | None:
-        """Read the latest image from the local history store."""
-        from .history import EventHistoryStore
-
-        store: EventHistoryStore | None = (
-            self.hass.data.get(DOMAIN, {}).get(self.coordinator.entry.entry_id, {}).get("history")
-        )
-        if store is None:
-            return None
-
-        events = store.list_events(limit=1)
-        if not events:
-            return None
-
-        path = store.resolve_image_path(events[0].get("event_id"), self._image_type)
-        if path is None:
-            return None
-
-        try:
-            data = await self.hass.async_add_executor_job(path.read_bytes)
-            self._cached_image = data
-            self._cached_image_time = utcnow()
-            return data
-        except OSError:
-            return None
-
 
 class BticinoSnapshotCamera(BticinoBaseEventCamera):
     """Representation of the Last Event Snapshot Camera."""
@@ -296,7 +298,7 @@ class BticinoSnapshotCamera(BticinoBaseEventCamera):
         super().__init__(coordinator, image_type="snapshot")
 
 
-class BticinoWebRTCCamera(BticinoEntity, Camera):
+class BticinoWebRTCCamera(_VisitorCamera):
     """BTicino WebRTC camera for live video from the intercom.
 
     Uses HA's native async WebRTC support. When the frontend requests a stream,
@@ -331,7 +333,6 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
     def __init__(
         self,
         coordinator: BticinoIntercomCoordinator,
-        account: AsyncAccount,
         signaling_client: SignalingClient,
         module_id: str | None,
         module_name: str,
@@ -339,18 +340,16 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         """Initialize the WebRTC camera."""
         super().__init__(coordinator, module_id)
         Camera.__init__(self)
-        self._account = account
         self._signaling = signaling_client
         self._attr_unique_id = f"{coordinator.entry.entry_id}_webrtc_{module_id}"
         self._attr_name = module_name
-        self._turn_servers: list[RTCIceServer] = []
         # The device streams to one client at a time, so a camera has one viewer.
         self._viewer: _Viewer | None = None
         # Terminates on their way; the next offer waits for them, so the device
         # has its peer slot back before being asked again.
         self._terminates: set[asyncio.Task] = set()
-        self._poster_event_id: str | None = None
-        self._poster_bytes: bytes | None = None
+        # Why the last view was ended on purpose, and until when that stands.
+        self._ended: tuple[datetime, WebRTCError] | None = None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -367,34 +366,7 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         """Return True if the coordinator has data and bridge is known."""
         return self.coordinator.last_update_success and self.coordinator.main_device_id is not None
 
-    async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
-        """Return the most recent snapshot for this module from local history."""
-        from .history import EventHistoryStore
-
-        store: EventHistoryStore | None = (
-            self.hass.data.get(DOMAIN, {}).get(self.coordinator.entry.entry_id, {}).get("history")
-        )
-
-        if store is not None:
-            events = [e for e in store.list_events() if e.get("module_id") in self._poster_module_ids()][:1]
-            if events:
-                event = events[0]
-                eid = event.get("event_id")
-                if eid == self._poster_event_id and self._poster_bytes:
-                    return self._poster_bytes
-                path = store.resolve_image_path(eid, "snapshot")
-                if path is not None:
-                    try:
-                        data = await self.hass.async_add_executor_job(path.read_bytes)
-                        self._poster_event_id = eid
-                        self._poster_bytes = data
-                        return data
-                    except OSError:
-                        _LOGGER.debug("Failed to read poster from %s", path)
-
-        return None
-
-    def _poster_module_ids(self) -> set[str]:
+    def _calling_module_ids(self) -> set[str]:
         """Return the history module ids whose calls belong to this unit.
 
         Calls announced by an RTC offer are recorded under the external unit's
@@ -847,6 +819,7 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
     async def _terminate(self, device_session: str) -> None:
         """Give a session's peer slot back to the device."""
         try:
+            await self._signaling.ensure_connected()  # It may have dropped meanwhile.
             await self._signaling.send_terminate(device_session)
         except Exception as err:
             _LOGGER.debug("Terminate for session %s failed: %s", device_session, err)
@@ -855,17 +828,6 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         """Wait for the terminates of the streams closed so far."""
         if self._terminates:
             await asyncio.wait(self._terminates)
-
-    async def _async_connect_signaling(self) -> None:
-        """Open the signaling connection, and make sure that somebody answers on it."""
-        await self._signaling.ensure_connected()
-        try:
-            await self._signaling.resubscribe()
-        except PyBticinoException:
-            if self._signaling.is_connected:
-                raise
-            # It looked open and was dead: this opens a new one.
-            await self._signaling.ensure_connected()
 
     async def async_handle_async_webrtc_offer(
         self,
@@ -890,20 +852,21 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         if call and not self._wants_to_talk(offer_sdp):
             send_message(WebRTCError(code="ringing", message="Somebody is at the door: answer to see the video"))
             return
+        if call is None and self._ended and utcnow() < self._ended[0]:
+            send_message(self._ended[1])
+            return
         if current := self._viewer:
             if current.call and self.coordinator.is_open(current.call["session_id"]):
                 send_message(WebRTCError(code="busy", message="The call was answered on another screen"))
                 return
-            self._fail(current, "replaced", "The video was opened on another screen")
+            self._fail(current, "replaced", "The video was opened on another screen", on_purpose=True)
 
         viewer = self._viewer = _Viewer(session_id, send_message, call)
-        if call:
-            self.coordinator.take_call(call["session_id"])
         try:
             # The 2026.11 talk button closes the stream and re-offers at once;
             # the closed session has to be gone before we ask for a new one.
             await self._async_finish_terminates()
-            await self._async_connect_signaling()
+            await self._signaling.ensure_ready()
             if self._viewer is not viewer:
                 return  # Closed or replaced while we were waiting.
             if call:
@@ -953,10 +916,12 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         async def on_event(device_session: str, event_type: str, data: dict) -> None:
             if self._viewer is not viewer:
                 return
-            message = (data.get("data", {}).get("error") or {}).get("message", event_type)
+            error = data.get("data", {}).get("error") or {}
+            message = error.get("message", event_type)
             _LOGGER.warning("Signaling event %s: %s", event_type, message)
             viewer.device_session = device_session
-            self._fail(viewer, event_type, message)
+            # A view the device refused can be tried again at once.
+            self._fail(viewer, event_type, message, on_purpose=not error)
 
         return SessionHandler(on_answer=on_answer, on_candidate=on_candidate, on_event=on_event)
 
@@ -1001,8 +966,9 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         """Answer the device's own offer: the call it is ringing for."""
         call_session = viewer.call["session_id"]
         device_offer = viewer.call["sdp"]
-        if not self.coordinator.is_open(call_session):
-            self._fail(viewer, "call_ended", "The call is over")
+        if not self.coordinator.is_waiting(call_session):
+            # Another client was quicker. Our answer would cut that conversation.
+            self._fail(viewer, "call_ended", "The call was answered elsewhere, or it is over", on_purpose=True)
             return
         # Keep the event for this ring even if our own answer causes the push
         # coordinator to remove its entry.
@@ -1018,20 +984,19 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
             offer_sdp, answer_sdp, {browser: device for device, browser in device_to_browser_media.items()}
         )
 
+        # From here on, closing the viewer ends the session on the device. Also
+        # when no ack comes: the device may have the answer all the same.
         viewer.device_session = call_session
-        try:
-            ack = await self._signaling.send_answer(
-                self.convert_offer_to_answer_sdp(answer_sdp),
-                session_id=call_session,
-                handler=self._session_handler(viewer, candidate_mlines=device_to_browser_ice),
-            )
-        except PyBticinoException:
-            viewer.device_session = None  # Not answered: another screen can try.
-            raise
+        self.coordinator.take_call(call_session)
+        ack = await self._signaling.send_answer(
+            self.convert_offer_to_answer_sdp(answer_sdp),
+            session_id=call_session,
+            handler=self._session_handler(viewer, candidate_mlines=device_to_browser_ice),
+        )
         if self._viewer is not viewer:
             return  # Closed while the answer awaited its ack, and hung up by that.
         if error := (ack or {}).get("error"):
-            viewer.device_session = None
+            viewer.device_session = None  # Not answered: another screen can try.
             self._fail(viewer, "answer_refused", str(error.get("message", error)))
             return
 
@@ -1105,6 +1070,11 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
         if not self.coordinator.is_waiting(call_session):
             return  # The ring ended, or somebody else was quicker.
         try:
+            await self._signaling.ensure_connected()  # It may have dropped meanwhile.
+        except PyBticinoException as err:
+            self._fail(viewer, "unmute_refused", f"The call could not be taken: {err}")
+            return
+        try:
             ack = await self._signaling.send_player("unmute", session_id=call_session)
         except PyBticinoException as err:
             # It may have arrived all the same: the accepted_call push will tell.
@@ -1133,32 +1103,29 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
     @callback
     def _async_get_webrtc_client_configuration(self) -> WebRTCClientConfiguration:
         """Return WebRTC client configuration with TURN servers."""
-        return WebRTCClientConfiguration(
-            configuration=RTCConfiguration(ice_servers=list(self._turn_servers)),
-        )
+        ice_servers = [
+            RTCIceServer(
+                urls=server.get("urls", server.get("url", [])),
+                username=server.get("username"),
+                credential=server.get("credential"),
+            )
+            for server in self.coordinator.turn_servers or []
+        ]
+        return WebRTCClientConfiguration(configuration=RTCConfiguration(ice_servers=ice_servers))
 
-    async def async_added_to_hass(self) -> None:
-        """Fetch TURN servers when entity is added."""
-        await super().async_added_to_hass()
-
-        try:
-            ice_servers_raw = await self._account.async_get_turn_servers()
-            self._turn_servers = [
-                RTCIceServer(
-                    urls=server.get("urls", server.get("url", [])),
-                    username=server.get("username"),
-                    credential=server.get("credential"),
-                )
-                for server in ice_servers_raw
-            ]
-            _LOGGER.info("Loaded %d TURN/STUN servers", len(self._turn_servers))
-        except Exception:
-            _LOGGER.warning("Failed to fetch TURN servers, WebRTC may not work behind NAT")
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Close the video of a call that is over: its end comes as a push."""
+        viewer = self._viewer
+        if viewer and viewer.call and not self.coordinator.is_open(viewer.call["session_id"]):
+            self._fail(viewer, "call_ended", "The call is over", on_purpose=True)
+        super()._handle_coordinator_update()
 
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
         """Close the stream a frontend no longer shows."""
         if self._viewer and self._viewer.session_id == session_id:
+            self._ended = None  # Whoever watched is in charge, and may open it again.
             self._close(self._viewer)
         else:
             _LOGGER.debug("Ignoring close of superseded WebRTC session %s", session_id)
@@ -1183,11 +1150,17 @@ class BticinoWebRTCCamera(BticinoEntity, Camera):
             self.coordinator.release_call(viewer.call["session_id"])
 
     @callback
-    def _fail(self, viewer: _Viewer, code: str, message: str) -> None:
-        """Close a stream and tell its frontend why."""
+    def _fail(self, viewer: _Viewer, code: str, message: str, *, on_purpose: bool = False) -> None:
+        """Close a stream and tell its frontend why.
+
+        ``on_purpose`` is for a view that worked and has to stay closed.
+        """
         if self._viewer is viewer:
             self._close(viewer)
-            viewer.send_message(WebRTCError(code=code, message=message))
+            error = WebRTCError(code=code, message=message)
+            if on_purpose:
+                self._ended = (utcnow() + REOPEN_BLOCK, error)
+            viewer.send_message(error)
 
     async def async_will_remove_from_hass(self) -> None:
         """Hand the open session back while the signaling connection is still there."""
@@ -1228,13 +1201,11 @@ class BticinoCallHomeCamera(BticinoWebRTCCamera):
     def __init__(
         self,
         coordinator: BticinoIntercomCoordinator,
-        account: AsyncAccount,
         signaling_client: SignalingClient,
     ) -> None:
         """Initialize the Call Home camera."""
         super().__init__(
             coordinator,
-            account,
             signaling_client,
             # Dial the bridge itself: its product type is not an external unit,
             # which is exactly what makes the call a "call home".
@@ -1247,23 +1218,5 @@ class BticinoCallHomeCamera(BticinoWebRTCCamera):
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         """Return a static 'VOICE ONLY' placeholder."""
         if self._poster is None:
-            self._poster = await self.hass.async_add_executor_job(self._generate_poster)
+            self._poster = await self.hass.async_add_executor_job(draw_placeholder, "Call Home", "VOICE ONLY")
         return self._poster
-
-    @staticmethod
-    def _generate_poster() -> bytes:
-        import io
-
-        from PIL import Image, ImageDraw, ImageFont
-
-        width, height = 640, 480
-        img = Image.new("RGB", (width, height), color=(0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        font_title = ImageFont.load_default(size=42)
-        font_sub = ImageFont.load_default(size=28)
-        draw.text((width / 2, height / 2 - 40), "CALL HOME", fill=(255, 255, 255), font=font_title, anchor="mm")
-        draw.text((width / 2, height / 2 + 20), "VOICE ONLY", fill=(180, 0, 0), font=font_sub, anchor="mm")
-        draw.rectangle([15, 15, width - 15, height - 15], outline=(60, 60, 60), width=2)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()

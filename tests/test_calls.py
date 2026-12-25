@@ -3,15 +3,18 @@
 import asyncio
 from copy import deepcopy
 from datetime import timedelta
+from itertools import pairwise
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCError
 from homeassistant.exceptions import HomeAssistantError
 from pybticino import PyBticinoException
+from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import async_capture_events, async_fire_time_changed
 
+from custom_components.bticino_intercom import camera as camera_platform
 from custom_components.bticino_intercom.const import (
     CALL_SENSOR_TIMEOUT,
     DATA_LAST_EVENT,
@@ -22,6 +25,7 @@ from custom_components.bticino_intercom.const import (
     EVENT_TYPE_MISSED_CALL,
     EVENT_TYPE_TERMINATED,
 )
+from custom_components.bticino_intercom.coordinator import ANSWERED_ELSEWHERE_SECONDS
 
 from .conftest import EXTERNAL_UNIT_2_ID, EXTERNAL_UNIT_ID, SESSION_ID
 
@@ -174,6 +178,58 @@ async def test_a_ring_is_announced_once_and_its_photo_follows(hass, home, ws_rtc
     assert home.coordinator.data[DATA_LAST_EVENT]["snapshot_url"] == "https://example.com/snapshot.jpg"
 
 
+@pytest.mark.parametrize("stored", [True, False])
+async def test_a_photo_that_was_not_stored_is_not_announced_as_stored(
+    hass, home, ws_rtc_offer, ws_incoming_call, stored
+):
+    """Its link still works for a while, but the snapshot camera does not have it."""
+    home.coordinator.history._download_image.return_value = "unit/photo.jpg" if stored else None
+    events = async_capture_events(hass, EVENT_CALL)
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+
+    assert events[1].data["stored"] is stored
+    assert home.ringing().attributes["ringing"]["stored"] is stored
+    assert home.ringing().attributes["ringing"]["snapshot_url"] == "https://example.com/snapshot.jpg"
+
+
+async def test_a_ring_without_a_photo_says_so(hass, home, ws_rtc_offer, ws_incoming_call):
+    """Whoever waits for the photo before telling the phones can stop."""
+    ws_incoming_call["extra_params"] |= {"snapshot_url": None, "vignette_url": None}
+    events = async_capture_events(hass, EVENT_CALL)
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+
+    assert [event.data["type"] for event in events] == ["ring", "snapshot"]
+    assert home.ringing().attributes["ringing"] == {"session_id": SESSION_ID, "stored": False}
+
+
+async def test_an_offer_that_names_no_unit_rings_the_only_one(home, ws_rtc_offer):
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    del ws_rtc_offer["extra_params"]["data"]["session_description"]["module_id"]
+    await home.push(ws_rtc_offer)
+    assert home.ringing().state == "on"
+    assert _errors(await home.open_camera("card")) == []
+    home.signaling.send_answer.assert_awaited_once()
+
+
+async def test_a_ring_is_shown_while_the_polls_fail(hass, home, ws_rtc_offer):
+    """The pushes come on a connection of their own."""
+    home.coordinator.async_set_update_error(ApiError(503, "Unavailable"))
+    await hass.async_block_till_done()
+    assert home.ringing().state == "off"
+
+    await home.coordinator._process_websocket_event(ws_rtc_offer)
+    await hass.async_block_till_done()
+
+    assert home.ringing().state == "on"
+    [doorbell] = [
+        state for state in hass.states.async_all("event") if state.attributes["module_id"] == EXTERNAL_UNIT_ID
+    ]
+    assert doorbell.attributes["event_type"] == "ring"
+    assert doorbell.state != "unavailable"
+
+
 async def test_an_offer_after_the_status_push_adds_the_video_to_the_same_ring(
     hass, home, ws_rtc_offer, ws_incoming_call
 ):
@@ -226,7 +282,70 @@ async def test_the_bridge_going_offline_or_online_is_read_at_once(home, ws_misse
     refresh.assert_awaited_once()
 
 
+async def test_another_makers_doorbell_does_not_ring_this_one(home, ws_incoming_call):
+    """A Netatmo doorbell in the same home: the auto-open blueprint would open this door."""
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    push = deepcopy(ws_incoming_call)
+    push["push_type"] = "NDB-incoming_call"
+    await home.push(push)
+
+    assert home.ringing().state == "off"
+    assert home.history() is None
+
+
 # --- How a call is remembered --------------------------------------------------
+
+
+async def test_the_next_ring_does_not_turn_an_answered_call_into_a_missed_one(home, ws_rtc_offer, ws_accepted_call):
+    """Some bridges never say that a call is over."""
+    await home.push(ws_rtc_offer)
+    await home.push(_push(ws_accepted_call, SESSION_ID))
+    answered = home.history()
+    await home.push(_push(ws_rtc_offer, OTHER_SESSION))
+
+    assert home.history() == answered
+    assert answered["answered"] is True
+    assert home.coordinator.active_call["session_id"] == OTHER_SESSION
+
+
+async def test_a_new_ring_leaves_the_conversation_here_alone(hass, home, ws_rtc_offer, ws_rtc_terminate, freezer):
+    """The next visitor rings while somebody talks to the first one."""
+    await home.push(ws_rtc_offer)
+    messages = await _answer(hass, home)
+    events = async_capture_events(hass, EVENT_CALL)
+    freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT - 1))
+    await home.push(_push(ws_rtc_offer, OTHER_SESSION))
+    assert _call_events(events) == [("ring", OTHER_SESSION, None)]
+
+    freezer.tick(timedelta(seconds=2))  # The first ring's time is up, not the second's.
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert home.ringing().state == "on"
+    assert _errors(messages) == []
+    assert _errors(await home.open_camera("second screen")) == ["busy"]
+
+    await home.push(ws_rtc_terminate)
+    assert _call_events(events)[1:] == [("end", SESSION_ID, "terminate")]
+    assert home.history()["answered"] is True
+    assert home.ringing().state == "on"
+
+
+async def test_a_call_answered_elsewhere_that_nobody_ends_is_over_after_a_while(
+    hass, home, ws_rtc_offer, ws_accepted_call, freezer
+):
+    await home.push(ws_rtc_offer)
+    await home.push(_push(ws_accepted_call, SESSION_ID))
+    answered = home.history()
+    events = async_capture_events(hass, EVENT_CALL)
+    for seconds in (CALL_SENSOR_TIMEOUT + 1, ANSWERED_ELSEWHERE_SECONDS):
+        assert events == []
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    assert _call_events(events) == [("end", SESSION_ID, "timeout")]
+    assert home.coordinator.active_call is None
+    assert home.history() == answered
 
 
 @pytest.mark.parametrize("end", ["ws_rtc_terminate", "ws_missed_call"])
@@ -266,7 +385,8 @@ async def _answer(hass, home, stream: str = "screen") -> list:
     home.coordinator.incoming_call_event(SESSION_ID).set()
     messages = await home.open_camera(stream)
     home.camera.async_webrtc_connected(stream)
-    await asyncio.sleep(0.01)  # the unmute goes out from a background task
+    for _ in range(10):  # The unmute goes out from a background task, and the clock may be frozen.
+        await asyncio.sleep(0)
     await hass.async_block_till_done()
     return messages
 
@@ -335,6 +455,31 @@ async def test_the_ring_timer_leaves_a_watched_call_open(hass, home, ws_rtc_offe
     home.signaling.send_terminate.assert_not_awaited()
 
 
+async def test_a_call_that_came_without_an_offer_goes_on_when_answered(
+    hass, home, ws_incoming_call, ws_accepted_call, freezer
+):
+    """A BDIY rings with the status push alone."""
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    await home.push(ws_incoming_call)
+    await home.push(ws_accepted_call)
+    events = async_capture_events(hass, EVENT_CALL)
+    freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert events == []
+
+
+async def test_a_long_conversation_here_is_not_cut(hass, home, ws_rtc_offer, freezer):
+    await home.push(ws_rtc_offer)
+    messages = await _answer(hass, home)
+    for seconds in (CALL_SENSOR_TIMEOUT + 1, 3600):
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+    assert _errors(messages) == []
+    assert home.coordinator.active_call["session_id"] == SESSION_ID
+
+
 # --- Answering -------------------------------------------------------------------
 
 
@@ -386,7 +531,139 @@ async def test_a_refused_answer_leaves_the_call_to_the_next_screen(home, ws_rtc_
     assert home.signaling.send_answer.await_count == 2
 
 
+@pytest.mark.parametrize("meanwhile", ["ring over", "rescind"])
+async def test_an_answer_refused_when_the_ring_is_over_ends_the_call(
+    hass, home, ws_rtc_offer, ws_rtc_rescind, freezer, meanwhile
+):
+    """Or the camera would say that somebody is at the door until the next ring."""
+    await home.push(ws_rtc_offer)
+
+    async def refuse(*_args, **_kwargs):
+        if meanwhile == "rescind":  # A phone was quicker; it could have been about our own answer.
+            await home.coordinator._handle_websocket_message(ws_rtc_rescind)
+        else:
+            freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
+            async_fire_time_changed(hass)
+            await asyncio.sleep(0)
+        return {"error": {"code": 2, "message": "Invalid access_token"}}
+
+    home.signaling.send_answer.side_effect = refuse
+    assert _errors(await home.open_camera("card")) == ["answer_refused"]
+    await hass.async_block_till_done()
+
+    assert home.coordinator.active_call is None
+    assert _errors(await home.open_camera("dashboard", offer=WATCH)) == []
+    assert home.history()["event_type"] == ("answered_elsewhere" if meanwhile == "rescind" else "missed_call")
+
+
+async def test_an_answer_without_an_ack_gives_the_peer_slot_back(hass, home, ws_rtc_offer):
+    """The device may have taken it, and holds one of its few places for us."""
+    await home.push(ws_rtc_offer)
+    home.signaling.send_answer.side_effect = PyBticinoException("Timeout waiting for the ack")
+    assert _errors(await home.open_camera("card")) == ["offer_failed"]
+    await hass.async_block_till_done()
+    home.signaling.send_terminate.assert_awaited_once_with(SESSION_ID)
+
+
+async def test_a_call_that_cannot_be_taken_reaches_the_screen(hass, home, ws_rtc_offer):
+    """The connection drops before the unmute: the bell goes on, and nobody would know."""
+    await home.push(ws_rtc_offer)
+    home.signaling.ensure_connected.side_effect = PyBticinoException("no network")
+    assert _errors(await _answer(hass, home)) == ["unmute_refused"]
+    home.signaling.send_player.assert_not_awaited()
+
+
+async def test_a_phone_that_answers_first_keeps_the_call(hass, home, ws_rtc_offer, ws_rtc_rescind):
+    """Our own answer would cut the conversation, and closing the screen would hang it up."""
+    await home.push(ws_rtc_offer)
+
+    async def meanwhile():
+        await home.coordinator._handle_websocket_message(ws_rtc_rescind)
+
+    home.signaling.ensure_ready.side_effect = meanwhile
+    assert _errors(await home.open_camera("card")) == ["call_ended"]
+    home.camera.close_webrtc_session("card")
+    await hass.async_block_till_done()
+
+    home.signaling.send_answer.assert_not_awaited()
+    home.signaling.send_terminate.assert_not_awaited()
+    assert home.history()["event_type"] == "answered_elsewhere"
+
+
+async def test_a_phone_that_talks_first_keeps_the_call(home, ws_rtc_offer, ws_accepted_call):
+    await home.push(ws_rtc_offer)
+
+    async def meanwhile():
+        await home.coordinator._handle_websocket_message(_push(ws_accepted_call, SESSION_ID))
+
+    home.signaling.ensure_ready.side_effect = meanwhile
+    assert _errors(await home.open_camera("card")) == ["call_ended"]
+    home.signaling.send_answer.assert_not_awaited()
+
+
 # --- Screens and sessions ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("end", ["ws_rtc_terminate", "ws_missed_call"])
+async def test_the_screen_is_told_when_the_call_ends(home, ws_rtc_offer, request, end):
+    """The end comes as a push, and the picture would stay frozen."""
+    await home.push(ws_rtc_offer)
+    messages = await home.open_camera("card")
+    await home.push(request.getfixturevalue(end))
+
+    assert _errors(messages) == ["call_ended"]
+
+
+async def test_two_screens_do_not_push_each_other_out(home, freezer):
+    """Home Assistant's player tries again a second after an error."""
+    first = await home.open_camera("hall", offer=WATCH)
+    second = await home.open_camera("kitchen", offer=WATCH)
+    assert _errors(first) == ["replaced"]
+
+    freezer.tick(timedelta(seconds=1))
+    assert _errors(await home.open_camera("hall again", offer=WATCH)) == ["replaced"]
+    assert _errors(second) == []
+
+    freezer.tick(timedelta(seconds=3))  # somebody opens it there on purpose
+    assert _errors(await home.open_camera("hall later", offer=WATCH)) == []
+
+
+async def test_the_talk_button_works_right_after_taking_the_video_over(home):
+    """It closes its own stream and opens another one at once."""
+    await home.open_camera("hall", offer=WATCH)
+    await home.open_camera("kitchen", offer=WATCH)
+    home.camera.close_webrtc_session("kitchen")
+    assert _errors(await home.open_camera("kitchen talks")) == []
+
+
+async def test_a_view_the_intercom_ends_stays_closed(home, ws_rtc_offer, freezer):
+    """The player would open it again by itself. A ring can be answered at once."""
+    await home.open_camera("hall", offer=WATCH)
+    handler = home.signaling.send_offer.await_args.kwargs["handler"]
+    await handler.on_event("view-1", "terminate", {})
+
+    freezer.tick(timedelta(seconds=1))
+    assert _errors(await home.open_camera("hall again", offer=WATCH)) == ["terminate"]
+    await home.push(ws_rtc_offer)
+    assert _errors(await home.open_camera("card")) == []
+
+
+async def test_a_stream_that_could_not_start_can_be_tried_again_at_once(home):
+    """The device may only be giving back the slot of the stream before."""
+    home.signaling.send_offer.side_effect = [PyBticinoException("Max number of peers reached"), "view-2"]
+    assert _errors(await home.open_camera("hall")) == ["offer_failed"]
+    assert _errors(await home.open_camera("hall again")) == []
+
+
+async def test_a_closed_view_is_handed_back_on_a_new_connection(hass, home):
+    """The intercom has few places, and a hang-up nobody sends keeps one."""
+    order = []
+    await home.open_camera("hall")
+    home.signaling.ensure_connected.side_effect = lambda: order.append("connect")
+    home.signaling.send_terminate.side_effect = lambda session: order.append(session)
+    home.camera.close_webrtc_session("hall")
+    await hass.async_block_till_done()
+    assert order == ["connect", "view-1"]
 
 
 async def test_answering_closes_the_live_view_of_another_screen(hass, home, ws_rtc_offer):
@@ -454,27 +731,20 @@ async def test_a_refused_offer_reaches_the_screen(home):
     assert "Max number of peers" in messages[-1].message
 
 
-async def test_a_dead_connection_is_replaced_before_the_offer(home):
-    """The connection can look open and be dead: the subscription is what finds out."""
-
-    async def dead():
-        home.signaling.is_connected = False
-        raise PyBticinoException("no answer")
-
-    home.signaling.resubscribe.side_effect = dead
-    home.signaling.ensure_connected.reset_mock()
-    assert _errors(await home.open_camera("screen")) == []
-    assert home.signaling.ensure_connected.await_count == 2
-    home.signaling.send_offer.assert_awaited_once()
+async def test_the_connection_is_checked_before_the_offer(home):
+    """It can look open and be dead."""
+    home.signaling.ensure_ready.side_effect = PyBticinoException("no answer")
+    assert _errors(await home.open_camera("screen")) == ["offer_failed"]
+    home.signaling.send_offer.assert_not_awaited()
 
 
 # --- Rejecting ---------------------------------------------------------------------
 
 
-async def test_reject_connects_first(hass, home, ws_rtc_offer):
-    """The signaling connection opens on demand: after a restart it is closed."""
+async def test_reject_checks_the_connection_first(hass, home, ws_rtc_offer):
+    """On a dead one the hang-up is lost, and the house rings on while Home Assistant says it worked."""
     order = []
-    home.signaling.ensure_connected.side_effect = lambda: order.append("connect")
+    home.signaling.ensure_ready.side_effect = lambda: order.append("connect")
     home.signaling.send_terminate.side_effect = lambda **_kwargs: order.append("terminate")
     await home.push(ws_rtc_offer)
 
@@ -495,9 +765,132 @@ async def test_a_failed_reject_says_so_and_keeps_the_ring(hass, home, ws_rtc_off
     assert home.coordinator.active_call is not None
 
 
+async def test_reject_ends_the_ring_it_names(hass, home, ws_rtc_offer):
+    """Two entrances ring, and the notification belongs to one of them."""
+    await home.push(ws_rtc_offer)
+    await home.push(_push(ws_rtc_offer, OTHER_SESSION, EXTERNAL_UNIT_2_ID))
+    await hass.services.async_call(DOMAIN, "reject_call", {"session_id": SESSION_ID}, blocking=True)
+
+    home.signaling.send_terminate.assert_awaited_once_with(session_id=SESSION_ID)
+    assert home.ringing(EXTERNAL_UNIT_ID).state == "off"
+    assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
+
+    await hass.services.async_call(DOMAIN, "reject_call", {"session_id": "over long ago"}, blocking=True)
+    assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
+
+
+async def test_rejecting_a_call_closes_the_screen_that_looks_at_it(hass, home, ws_rtc_offer):
+    await home.push(ws_rtc_offer)
+    messages = await home.open_camera("card")
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    assert _errors(messages) == ["call_ended"]
+
+
 async def test_reject_leaves_a_conversation_alone(hass, home, ws_rtc_offer, ws_accepted_call):
     """Somebody is already talking to the visitor: there is no ring to reject."""
     await home.push(ws_rtc_offer)
     await home.push(_push(ws_accepted_call, SESSION_ID))
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     home.signaling.send_terminate.assert_not_awaited()
+
+
+async def test_a_call_answered_while_the_reject_connects_goes_on(hass, home, ws_rtc_offer, ws_accepted_call):
+    await home.push(ws_rtc_offer)
+
+    async def meanwhile():
+        await home.coordinator._handle_websocket_message(_push(ws_accepted_call, SESSION_ID))
+
+    home.signaling.ensure_ready.side_effect = meanwhile
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    home.signaling.send_terminate.assert_not_awaited()
+    assert home.coordinator.active_call is not None
+
+
+async def test_reject_finds_the_ring_in_any_account(hass, home, ws_rtc_offer):
+    idle = {"coordinator": Mock(ringing_call=Mock(return_value=None)), "signaling_client": Mock()}
+    await home.push(ws_rtc_offer)
+    with patch.dict(hass.data, {DOMAIN: {"another account": idle, **hass.data[DOMAIN]}}):
+        await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    home.signaling.send_terminate.assert_awaited_once_with(session_id=SESSION_ID)
+
+
+async def test_a_rejected_call_is_not_missed(hass, home, ws_rtc_offer, ws_missed_call):
+    """The cloud reports a call as missed when nobody talked, whoever ended it."""
+    await home.push(ws_rtc_offer)
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    missed = async_capture_events(hass, EVENT_LOGBOOK_MISSED_CALL)
+    await home.push(ws_missed_call)
+    assert missed == []
+    assert home.history()["event_type"] == EVENT_TYPE_TERMINATED
+
+
+# --- The visitor's picture ---------------------------------------------------------
+
+
+@pytest.fixture
+def pictures(home, tmp_path):
+    """Photos on a disk of their own, that arrive when the test says so."""
+    history = home.coordinator.history
+    history._root = tmp_path
+    arrived = asyncio.Event()
+
+    async def download(_module_id: str, event_id: str, kind: str, _url: str) -> str:
+        await arrived.wait()
+        (tmp_path / f"{event_id}_{kind}.jpg").write_bytes(event_id.encode())
+        return f"{event_id}_{kind}.jpg"
+
+    history._download_image.side_effect = download
+    return arrived
+
+
+def _snapshot_camera(hass):
+    return next(
+        entity
+        for entity in hass.data["entity_components"]["camera"].entities
+        if str(entity.unique_id).endswith("_last_snapshot")
+    )
+
+
+async def test_the_picture_gets_a_new_address_at_the_ring_and_with_the_photo(
+    hass, home, pictures, ws_rtc_offer, ws_incoming_call
+):
+    """A frontend loads it again only then, and the ring comes before the photo."""
+    cameras = [home.camera, _snapshot_camera(hass)]
+
+    def addresses() -> list[str]:
+        return [hass.states.get(camera.entity_id).attributes["entity_picture"] for camera in cameras]
+
+    seen = [addresses()]
+    await home.push(ws_rtc_offer)
+    seen.append(addresses())
+    pictures.set()
+    await home.push(ws_incoming_call)
+    seen.append(addresses())
+    for before, after in pairwise(seen):
+        assert all(old != new for old, new in zip(before, after, strict=True))
+    assert [await camera.async_camera_image() for camera in cameras] == [SESSION_ID.encode()] * 2
+
+    home.coordinator.async_update_listeners()  # Nothing new to show.
+    await hass.async_block_till_done()
+    assert addresses() == seen[-1]
+
+
+async def test_a_screen_that_asks_early_waits_for_the_photo(hass, home, pictures, ws_rtc_offer, ws_incoming_call):
+    await home.push(ws_rtc_offer)
+    asked = hass.async_create_task(home.camera.async_camera_image())
+    await home.coordinator._handle_websocket_message(ws_incoming_call)
+    await asyncio.sleep(0)
+    assert not asked.done()
+    pictures.set()
+    assert await asked == SESSION_ID.encode()
+
+
+@pytest.mark.parametrize("history", ["on", "off"])
+async def test_a_ring_without_a_photo_shows_a_picture_that_says_so(hass, home, ws_rtc_offer, history):
+    """Not the previous visitor, and not an error."""
+    if history == "off":
+        home.coordinator.history = None
+    await home.push(ws_rtc_offer)
+    with patch.object(camera_platform, "PHOTO_WAIT_SECONDS", 0.05):
+        for camera in (home.camera, _snapshot_camera(hass)):
+            assert (await camera.async_camera_image()).startswith(b"\x89PNG")

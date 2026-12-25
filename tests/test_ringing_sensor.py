@@ -6,7 +6,8 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import Context
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from pytest_homeassistant_custom_component.common import async_capture_events, async_fire_time_changed
 
 from custom_components.bticino_intercom.const import (
@@ -49,6 +50,7 @@ async def test_the_photo_joins_the_current_ring(hass, live_ring, ws_rtc_offer, w
         "session_id": SESSION_ID,
         "snapshot_url": "https://example.com/snapshot.jpg",
         "vignette_url": "https://example.com/vignette.jpg",
+        "stored": False,
     }
 
 
@@ -112,7 +114,7 @@ async def test_late_enrichment_preserves_event_without_reopening_sensor(
     if outcome == "reject":
         await hass.services.async_call(DOMAIN, "reject_call", {"entry_id": coord.entry.entry_id}, blocking=True)
     elif outcome == "timeout":
-        coord.fire_call_timeout(EXTERNAL_UNIT_ID)
+        coord.end_ring(coord.active_call)
     elif outcome == "answer":
         coord.mark_call_answered(SESSION_ID)
     else:
@@ -145,7 +147,7 @@ async def test_status_only_reject_after_timeout_is_a_no_op(hass, live_ring, ws_i
     del coord.data["modules"][EXTERNAL_UNIT_2_ID]
     await coord._process_websocket_event(ws_incoming_call)
     await hass.async_block_till_done()
-    coord.fire_call_timeout(EXTERNAL_UNIT_ID)
+    coord.end_ring(coord.active_call)
     await hass.async_block_till_done()
     events = async_capture_events(hass, EVENT_CALL)
     await hass.services.async_call(DOMAIN, "reject_call", {"entry_id": coord.entry.entry_id}, blocking=True)
@@ -159,7 +161,7 @@ async def test_next_ring_does_not_inherit_a_session_or_image(hass, live_ring, ws
     del coord.data["modules"][EXTERNAL_UNIT_2_ID]
     await coord._process_websocket_event(ws_incoming_call)
     await hass.async_block_till_done()
-    coord.fire_call_timeout(EXTERNAL_UNIT_ID)
+    coord.end_ring(coord.active_call)
     await hass.async_block_till_done()
     new = deepcopy(ws_incoming_call)
     for key in ("session_id", "subevent_id", "snapshot_url", "vignette_url"):
@@ -167,7 +169,7 @@ async def test_next_ring_does_not_inherit_a_session_or_image(hass, live_ring, ws
     await coord._process_websocket_event(new)
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "on"
-    assert hass.states.get(entity_id).attributes["ringing"] == {}
+    assert hass.states.get(entity_id).attributes["ringing"] == {"stored": False}
 
 
 async def test_foreign_and_closed_metadata_cannot_replace_current_ring(hass, live_ring, ws_rtc_offer):
@@ -218,6 +220,7 @@ def test_ring(hass, debug_logging, live_ring):
     coord, _ = live_ring
     assert EXTERNAL_UNIT_2_ID in coord.data["modules"]
     coord.history = AsyncMock()
+    coord.history.async_record_call.return_value = {}
 
     def module_entity(domain, module_id):
         return next(
@@ -286,3 +289,15 @@ async def test_status_only_ring_is_rejected_among_several_units(hass, test_ring,
         ("end", EXTERNAL_UNIT_2_ID, "test-2", "rejected")
     ]
     mock_signaling_client.send_terminate.assert_not_called()
+
+
+async def test_only_an_administrator_can_make_a_test_ring(hass, test_ring, hass_read_only_user):
+    """A test ring can start the automation that opens the door."""
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN,
+            "inject_test_event",
+            {"session_id": "looks-real"},
+            blocking=True,
+            context=Context(user_id=hass_read_only_user.id),
+        )

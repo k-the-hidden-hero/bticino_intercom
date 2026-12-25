@@ -40,6 +40,7 @@ class BticinoDoorbellEvent(BticinoEntity, EventEntity):
     _attr_device_class = EventDeviceClass.DOORBELL
     _attr_event_types: ClassVar[list[str]] = [DoorbellEventType.RING]
     _attr_icon = "mdi:doorbell-video"
+    available = True  # The ring comes by push, also while the polls fail.
 
     def __init__(self, coordinator: BticinoIntercomCoordinator, module_id: str) -> None:
         """Initialize the doorbell event entity."""

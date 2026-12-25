@@ -74,8 +74,12 @@ class BticinoLock(BticinoCommandEntity, LockEntity):
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock: a pulse, so the lock shows locked again a few seconds later."""
         self._cancel_relock()
-        self._relock_canceller = async_call_later(self.hass, LOCK_RELOCK_DELAY, self._relock_callback)
+        # The pulse shows until its timer ends, and starts when the cloud says
+        # that the door opens: that can take a while.
+        self._relock_canceller = lambda: None
         await self._async_command(self._unlock_state, is_locked=False)
+        self._cancel_relock()
+        self._relock_canceller = async_call_later(self.hass, LOCK_RELOCK_DELAY, self._relock_callback)
         self._last_unlocked = datetime.now(UTC).isoformat()
         self.async_write_ha_state()
 

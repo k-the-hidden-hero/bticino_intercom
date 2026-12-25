@@ -184,14 +184,11 @@ async def test_temporary_mute_uses_the_duration_entity(
     assert state.attributes["muted_until"] == "2026-11-05T12:15:00+00:00"
 
 
-@pytest.mark.parametrize(
-    "answer", [{"return_value": {"status": "error"}}, {"side_effect": ApiError(200, "Command refused")}]
-)
 async def test_a_rejected_write_is_reported(
-    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_account: AsyncMock, answer: dict[str, Any]
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_account: AsyncMock
 ) -> None:
     """A write the cloud does not accept fails the service call and changes nothing."""
-    mock_account.async_set_module_configs.configure_mock(**answer)
+    mock_account.async_set_module_configs.side_effect = ApiError(200, "Command refused")
 
     with pytest.raises(HomeAssistantError) as error:
         await _select(hass, "always_muted")

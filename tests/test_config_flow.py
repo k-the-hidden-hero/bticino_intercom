@@ -1,5 +1,6 @@
 """Tests for the BTicino config flow."""
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -335,7 +336,7 @@ async def test_options_flow(
 def _token_answer(status: int, payload: dict) -> MagicMock:
     """A session whose token endpoint always gives this answer."""
     response = MagicMock(status=status)
-    response.text = AsyncMock(return_value=str(payload))
+    response.text = AsyncMock(return_value=json.dumps(payload))
     response.json = AsyncMock(return_value=payload)
     session = MagicMock(closed=False)
     session.post.return_value.__aenter__ = AsyncMock(return_value=response)

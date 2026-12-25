@@ -1,7 +1,7 @@
 """Tests for BTicino integration setup and unload."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -10,7 +10,8 @@ from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pybticino.exceptions import ApiError, AuthError
+from pybticino import WebsocketClient
+from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
@@ -412,6 +413,68 @@ async def test_reload_after_start_leaves_the_spent_listener_alone(
 
     assert mock_config_entry.state is ConfigEntryState.NOT_LOADED
     assert "Unable to remove unknown job listener" not in caplog.text
+
+
+async def test_pushes_start_when_the_setup_ends_during_the_start(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """The start event is over by then, and it does not come twice."""
+    hass.set_state(CoreState.starting)
+    await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+    mock_websocket_client.connect.assert_awaited()
+
+
+async def test_a_long_outage_of_the_push_server_reloads_nothing(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """A reload makes every entity unavailable and closes the video. The next try is enough."""
+    tried_enough = asyncio.Event()
+
+    async def connect() -> None:
+        tries = mock_websocket_client.connect.await_count
+        if tries > 10:
+            tried_enough.set()
+            await asyncio.Event().wait()
+        if tries > 1:
+            raise PyBticinoException("no route to host")
+
+    mock_websocket_client.connect.side_effect = connect
+    with (
+        patch("custom_components.bticino_intercom.BOOT_RETRY_DELAYS", [0]),
+        patch("custom_components.bticino_intercom.RUNTIME_RETRY_DELAYS", [0]),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        await _setup_integration(
+            hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+        await asyncio.wait_for(tried_enough.wait(), timeout=5)
+    reload.assert_not_called()
+
+
+async def test_unload_closes_the_connections_that_were_just_opening(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_signaling_client: AsyncMock
+) -> None:
+    """The hourly change leaves its new push connection here before it closes the old one."""
+    newest = create_autospec(WebsocketClient, instance=True)
+    hass.data[DOMAIN][mock_setup_entry.entry_id][WEBSOCKET_CLIENT_KEY] = newest
+    assert mock_signaling_client.is_connected is False
+
+    assert await hass.config_entries.async_unload(mock_setup_entry.entry_id)
+
+    newest.disconnect.assert_awaited_once()
+    mock_signaling_client.disconnect.assert_awaited_once()
 
 
 async def test_unload_before_start_removes_the_waiting_listener(

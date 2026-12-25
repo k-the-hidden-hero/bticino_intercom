@@ -595,6 +595,52 @@ class TestBackfillHistory:
 
         history.async_record_call.assert_not_awaited()
 
+    async def test_a_recorded_call_gets_the_photo_it_lacks(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """Its download failed when the push came. How the call went is known already."""
+        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.has_photo.return_value = False
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL)], {})
+
+        assert history.async_record_call.await_args.kwargs["snapshot_url"] == "https://example.com/snap.jpg"
+        history.async_close_call.assert_not_awaited()
+
+    async def test_an_expired_photo_is_not_asked_for(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.has_photo.return_value = False
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL, age=timedelta(days=2))], {})
+
+        history.async_record_call.assert_not_awaited()
+
+    async def test_the_photo_can_be_on_the_ring(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """The last step of a call may come without the pictures taken when it rang."""
+        call = _polled_call(EVENT_TYPE_INCOMING_CALL)
+        [ring] = call["subevents"]
+        call["subevents"].append({"type": EVENT_TYPE_MISSED_CALL, "time": ring["time"] + 30, "session_id": SESSION_ID})
+        await coordinator._backfill_history([call], {})
+
+        recorded = history.async_record_call.await_args.kwargs
+        assert recorded["snapshot_url"] == "https://example.com/snap.jpg"
+        assert recorded["vignette_url"] == "https://example.com/vig.jpg"
+
+    async def test_calls_beyond_the_limit_are_not_brought_back(
+        self, hass: HomeAssistant, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """The retention deletes them once a day, and each poll would record them again."""
+        hass.config_entries.async_update_entry(coordinator.entry, options={"history_max_events": 1})
+        calls = [
+            _polled_call(EVENT_TYPE_MISSED_CALL, session_id=f"{hours} hours ago", age=timedelta(hours=hours))
+            for hours in (3, 1, 2)
+        ]
+        await coordinator._backfill_history(calls, {})
+
+        assert [call.kwargs["event_id"] for call in history.async_record_call.await_args_list] == ["1 hours ago"]
+
     async def test_noop_without_history(self, coordinator: BticinoIntercomCoordinator) -> None:
         """Should not crash when history is disabled."""
         coordinator.history = None
@@ -687,7 +733,7 @@ class TestCallEventEmission:
         await hass.async_block_till_done()
 
         events = async_capture_events(hass, "bticino_intercom_call")
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
+        coordinator.end_ring(coordinator.active_call)
         await hass.async_block_till_done()
 
         end_events = [e for e in events if e.data.get("type") == "end"]
@@ -1300,34 +1346,6 @@ class TestAnsweredCallRingTimeout:
     def _end_events(events: list) -> list:
         return [e for e in events if e.data.get("type") == "end"]
 
-    async def test_timeout_after_accepted_call_fires_no_end_event(
-        self, hass, coordinator, ws_rtc_offer, ws_accepted_call
-    ) -> None:
-        await coordinator._process_websocket_event(ws_rtc_offer)
-        await coordinator._process_websocket_event(ws_accepted_call)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
-        # the device's terminate still needs the session id to end the call
-        assert coordinator.active_call is not None
-
-    async def test_timeout_after_home_assistant_answered_fires_no_end_event(
-        self, hass, coordinator, ws_rtc_offer
-    ) -> None:
-        await coordinator._process_websocket_event(ws_rtc_offer)
-        coordinator.mark_call_answered(SESSION_ID)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
-
     async def test_accepted_call_stops_the_ringing_sensor(self, coordinator, ws_rtc_offer, ws_accepted_call) -> None:
         """The sensor means "ringing": once the call is picked up it turns off."""
         await coordinator._process_websocket_event(ws_rtc_offer)
@@ -1341,21 +1359,6 @@ class TestAnsweredCallRingTimeout:
 
         assert (False, EXTERNAL_UNIT_ID) in [(args[2], args[3]) for args in signals]
 
-    async def test_status_only_ring_accepted_fires_no_end_on_timeout(
-        self, hass, coordinator, ws_incoming_call, ws_accepted_call
-    ) -> None:
-        """BDIY rings arrive as incoming_call alone, with no RTC offer."""
-        del coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
-        await coordinator._process_websocket_event(ws_incoming_call)
-        await coordinator._process_websocket_event(ws_accepted_call)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
-
     async def test_next_ring_after_an_answered_call_times_out_again(
         self, hass, coordinator, ws_rtc_offer, ws_rtc_terminate
     ) -> None:
@@ -1368,7 +1371,7 @@ class TestAnsweredCallRingTimeout:
         await hass.async_block_till_done()
 
         events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
+        coordinator.end_ring(coordinator.active_call)
         await hass.async_block_till_done()
 
         end_events = self._end_events(events)

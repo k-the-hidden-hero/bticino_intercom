@@ -211,6 +211,28 @@ async def test_close_call_does_not_overwrite_real_snapshot_with_placeholder(
     assert snap_path is not None and snap_path.read_bytes() == b"SNAPSHOT"
 
 
+async def test_a_photo_that_comes_late_replaces_the_placeholder(
+    hass: HomeAssistant, patch_session: _FakeSession, tmp_path
+) -> None:
+    """The call was closed as SOUND ONLY because the download had failed."""
+    call = {"event_id": "late", "module_id": "m", "module_name": "Front", "vignette_url": None}
+    with patch.object(hass.config, "path", side_effect=lambda *parts: str(tmp_path.joinpath(*parts))):
+        store = EventHistoryStore(hass, "entry_late")
+        await store.async_load()
+        await store.async_record_call(**call, snapshot_url="https://example.com/not-there-yet.jpg")
+        await store.async_close_call(event_id="late", event_type="terminated")
+        placeholder = store.resolve_image_path("late", "snapshot")
+        assert placeholder.exists()
+        assert not store.has_photo("late")
+
+        await store.async_record_call(**call, snapshot_url="https://example.com/snap.jpg")
+
+    assert store.has_photo("late")
+    assert store.resolve_image_path("late", "snapshot").read_bytes() == b"SNAPSHOT"
+    assert not placeholder.exists()
+    assert store.get_event("late")["event_type"] == "terminated"
+
+
 async def test_close_call_marks_answered(
     hass: HomeAssistant,
     patch_session: _FakeSession,
@@ -283,9 +305,12 @@ async def test_retention_by_days_and_count(
             event_timestamp=old_ts,
         )
 
+        kept, dropped = (store.resolve_image_path(event_id, "snapshot") for event_id in ("fresh", "old"))
         purged = await store.async_apply_retention(retention_days=30, max_events=500)
 
     assert purged == 1
+    assert kept.exists()
+    assert not dropped.exists()
     assert [e["event_id"] for e in store.list_events()] == ["fresh"]
 
 

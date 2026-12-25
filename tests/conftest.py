@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
-from pybticino import AsyncAccount, AuthHandler
+from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
@@ -337,21 +337,16 @@ def mock_account_voice_only(mock_modules_data_voice_only, mock_events_history) -
 @pytest.fixture
 def mock_websocket_client() -> AsyncMock:
     """Create a persistent mock WebsocketClient."""
-    mock_ws = AsyncMock()
-    mock_ws.connect = AsyncMock()
-    mock_ws.disconnect = AsyncMock()
-    mock_ws.get_listener_task = MagicMock(return_value=None)
+    mock_ws = create_autospec(WebsocketClient, instance=True)
+    mock_ws.get_listener_task.return_value = None
     return mock_ws
 
 
 @pytest.fixture
 def mock_signaling_client() -> AsyncMock:
     """Create a persistent mock SignalingClient."""
-    mock_sig = AsyncMock()
+    mock_sig = create_autospec(SignalingClient, instance=True)
     mock_sig.is_connected = False
-    # set_session_from_push is a sync method in pybticino — use MagicMock
-    # to avoid "coroutine never awaited" warnings from AsyncMock
-    mock_sig.set_session_from_push = MagicMock()
     return mock_sig
 
 

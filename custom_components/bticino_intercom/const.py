@@ -27,8 +27,6 @@ DEFAULT_DND_DURATION_MINUTES = 60
 # Default values
 DEFAULT_NAME = "BTicino Classe 100X/300X"
 
-# Data keys are managed internally or via coordinator
-
 # Events / Push Types
 EVENT_TYPE_INCOMING_CALL = "incoming_call"
 EVENT_TYPE_ANSWERED_ELSEWHERE = "answered_elsewhere"
@@ -40,7 +38,6 @@ EVENT_TYPE_ACCEPTED_CALL = "accepted_call"
 SUBTYPE_DOORLOCK = "bndl_doorlock"
 SUBTYPE_STAIRCASE_LIGHT = "bnsl_staircase_light"
 SUBTYPE_EXTERNAL_UNIT = "bneu_external_unit"
-# Add other known subtypes here if needed
 
 # Dispatcher signal
 SIGNAL_CALL_RECEIVED = f"{DOMAIN}_call_received"
@@ -68,7 +65,6 @@ LOCK_RELOCK_DELAY = 5  # seconds
 CALL_SENSOR_TIMEOUT = 30  # seconds: how long the device rings
 
 # Camera specific constants
-IMAGE_CACHE_SECONDS = 300  # 5 minutes
 
 # --- Call session tracking ---
 # Window during which a session_id is remembered as "recently closed",

@@ -1,5 +1,6 @@
 """Tests for the BTicino lock platform."""
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -354,6 +355,27 @@ async def test_light_as_lock_keeps_its_name_and_attributes(
     assert entry.original_name == "Luci Scale Lock"
     assert state.attributes["represented_as"] == "lock"
     assert "last_unlocked" not in state.attributes
+
+
+async def test_a_slow_cloud_does_not_hide_the_opening(hass, mock_setup_entry, freezer: FrozenDateTimeFactory) -> None:
+    """The five seconds start when the door opens, not when the button is pressed."""
+    coordinator = _get_coordinator(hass, mock_setup_entry)
+    entity_id = _lock_of(hass, LOCK_MODULE_ID)
+
+    async def answer_late(**_kwargs) -> None:
+        freezer.tick(timedelta(seconds=9))
+        async_fire_time_changed(hass)
+        coordinator.async_update_listeners()
+        await asyncio.sleep(0)
+
+    coordinator.account.async_set_module_state.side_effect = answer_late
+    await _call(hass, "unlock", entity_id)
+    assert hass.states.get(entity_id).state == LockState.UNLOCKED
+
+    freezer.tick(timedelta(seconds=6))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == LockState.LOCKED
 
 
 @pytest.mark.parametrize("module_id", [LOCK_MODULE_ID, LIGHT_MODULE_ID])

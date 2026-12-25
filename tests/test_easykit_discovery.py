@@ -97,13 +97,6 @@ async def test_easykit_type_only_modules_create_supported_entities(
     assert len(hass.states.async_entity_ids(LOCK_DOMAIN)) == 1
     assert len(hass.states.async_entity_ids(LIGHT_DOMAIN)) == 1
 
-    call_sensor = next(
-        entity
-        for entity in hass.data["entity_components"][BINARY_SENSOR_DOMAIN].entities
-        if entity.unique_id.endswith(f"_call_{EXTERNAL_UNIT_ID}")
-    )
-    assert call_sensor._associated_lock_ids == [DOORLOCK_ID]
-
 
 async def test_easykit_type_only_staircase_light_can_be_represented_as_lock(
     hass: HomeAssistant,

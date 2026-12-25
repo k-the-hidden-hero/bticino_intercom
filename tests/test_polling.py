@@ -1,5 +1,6 @@
 """Tests for what one 5-minute poll reads, and for what a failed read does to it."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,15 +8,17 @@ import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from pybticino.exceptions import ApiError, AuthError
 
 from custom_components.bticino_intercom.const import DOMAIN
 from custom_components.bticino_intercom.coordinator import (
     MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+    TOPOLOGY_REFRESH_INTERVAL,
     BticinoIntercomCoordinator,
 )
 
-from .conftest import BRIDGE_MAC, HOME_ID
+from .conftest import BRIDGE_MAC, DOORLOCK_ID, HOME_ID, STAIRCASE_LIGHT_ID
 
 OTHER_HOME_ID = "fedcba9876543210fedcba98"
 OTHER_BRIDGE_MAC = "00:03:50:00:00:02"
@@ -147,3 +150,123 @@ async def test_a_rejected_login_reaches_reauth_from_every_read(polled: BticinoIn
         pytest.raises(ConfigEntryAuthFailed),
     ):
         await polled._async_update_data()
+
+
+async def test_a_refused_token_is_an_outage_and_no_wrong_password(polled: BticinoIntercomCoordinator) -> None:
+    """The library renewed it already and the login worked: the cloud is unwell, the password is fine."""
+    polled.data = await polled._async_update_data()
+    for read in ("async_get_home_status", "async_get_events"):
+        getattr(polled.account, read).side_effect = ApiError(403, "Invalid access token")
+
+    assert await polled._async_update_data() is polled.data
+    assert polled._consecutive_transient_errors == 1
+
+
+async def test_states_survive_a_status_that_could_not_be_read(polled: BticinoIntercomCoordinator, freezer) -> None:
+    """A new topology says nothing about them: a light that is on must not turn off."""
+    status = polled.account.async_get_home_status
+    status.return_value = {"body": {"home": {"modules": [{"id": STAIRCASE_LIGHT_ID, "status": "on"}]}}}
+    polled.data = await polled._async_update_data()
+    assert polled.data["modules"][STAIRCASE_LIGHT_ID]["status"] == "on"
+
+    freezer.tick(TOPOLOGY_REFRESH_INTERVAL)
+    for module in polled.account.homes[HOME_ID].modules:
+        module.raw_data = {key: value for key, value in module.raw_data.items() if key != "status"}
+    status.side_effect = ApiError(500, "Server down")
+    data = await polled._async_update_data()
+
+    assert polled.account.async_update_topology.await_count == 2
+    assert data["modules"][STAIRCASE_LIGHT_ID]["status"] == "on"
+
+
+async def test_a_poll_leaves_the_librarys_objects_alone(polled: BticinoIntercomCoordinator) -> None:
+    """What was written into them would be lost with the next topology."""
+    polled.account.async_get_home_status.return_value = {
+        "body": {"home": {"modules": [{"id": BRIDGE_MAC, "firmware_name": "9.9.9"}]}}
+    }
+
+    data = await polled._async_update_data()
+
+    assert data["modules"][BRIDGE_MAC]["firmware_name"] == "9.9.9"
+    bridge = next(m for m in polled.account.homes[HOME_ID].modules if m.id == BRIDGE_MAC)
+    assert bridge.raw_data["firmware_name"] == "1.2.3"
+    [device] = dr.async_entries_for_config_entry(dr.async_get(polled.hass), polled.entry.entry_id)
+    assert device.sw_version == "9.9.9"
+
+
+async def test_the_relay_servers_are_renewed_with_the_topology(polled: BticinoIntercomCoordinator, freezer) -> None:
+    """Their passwords expire; one failed read is made good at the next poll."""
+    turn = polled.account.async_get_turn_servers
+    turn.side_effect = ApiError(503, "Unavailable")
+    polled.data = await polled._async_update_data()
+    assert polled.turn_servers is None
+    assert polled._consecutive_transient_errors == 0
+
+    turn.side_effect = [[{"urls": ["turn:a"]}], [{"urls": ["turn:b"]}]]
+    await polled._async_update_data()
+    await polled._async_update_data()
+    assert polled.turn_servers == [{"urls": ["turn:a"]}]
+
+    freezer.tick(TOPOLOGY_REFRESH_INTERVAL)
+    await polled._async_update_data()
+    assert polled.turn_servers == [{"urls": ["turn:b"]}]
+
+
+@pytest.mark.parametrize(("failed", "polls"), [(0, 1), (1, 0), (MAX_CONSECUTIVE_TRANSIENT_ERRORS, 1)])
+async def test_a_ring_during_an_outage_does_not_count_against_the_lock(
+    polled: BticinoIntercomCoordinator, ws_rtc_offer, failed: int, polls: int
+) -> None:
+    """Every push asks for a poll, and three failed ones make the lock unavailable with the visitor waiting."""
+    polled._consecutive_transient_errors = failed
+    with patch.object(polled, "async_request_refresh", AsyncMock()) as refresh:
+        await polled._handle_websocket_message(ws_rtc_offer)
+        await polled.hass.async_block_till_done()
+    assert refresh.await_count == polls
+
+
+async def test_a_poll_does_not_wait_for_the_pictures(
+    polled: BticinoIntercomCoordinator, mock_events_history: list[dict[str, Any]]
+) -> None:
+    """The first poll is part of the setup: a slow picture server must not keep the lock away."""
+    now = dt_util.utcnow().timestamp()
+    mock_events_history[0]["time"] = now
+    never = asyncio.Event()
+
+    async def download(**_: Any) -> None:
+        await never.wait()
+
+    polled.history = MagicMock()
+    polled.history.get_event.return_value = None
+    polled.history.async_record_call = AsyncMock(side_effect=download)
+
+    async with asyncio.timeout(1):
+        await polled._async_update_data()
+        await asyncio.sleep(0)
+        await polled._async_update_data()
+
+    polled.history.async_record_call.assert_awaited_once()  # and a second one does not pile up
+    polled._backfill_task.cancel()
+
+
+async def test_a_module_that_was_missing_at_setup_gets_its_entities(
+    polled: BticinoIntercomCoordinator, freezer, ws_rtc_offer
+) -> None:
+    """The cloud can leave the lock out of its answer just when the entities are created."""
+    modules = polled.account.homes[HOME_ID].modules
+    lock = next(module for module in modules if module.id == DOORLOCK_ID)
+    modules.remove(lock)
+    polled.data = {}
+    with patch.object(polled.hass.config_entries, "async_schedule_reload") as reload:
+        polled.data = await polled._async_update_data()
+        polled.data = await polled._async_update_data()
+        reload.assert_not_called()
+
+        modules.append(lock)
+        await polled._process_websocket_event(ws_rtc_offer)
+        polled.data = await polled._async_update_data()
+        reload.assert_not_called()  # it would cut the call off
+
+        polled.reject_call(polled.active_call)
+        polled.data = await polled._async_update_data()
+        polled.data = await polled._async_update_data()
+        reload.assert_called_once_with(polled.entry.entry_id)
