@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +17,7 @@ from pytest_homeassistant_custom_component.common import async_capture_events
 
 from custom_components.bticino_intercom.const import (
     CALL_RETRANSMIT_WINDOW,
+    CALL_SENSOR_TIMEOUT,
     CALL_SESSION_MAX_DURATION,
     DATA_LAST_EVENT,
     EVENT_CALL,
@@ -1491,6 +1494,175 @@ class TestAnsweredCallRingTimeout:
         end_events = self._end_events(events)
         assert len(end_events) == 1
         assert end_events[0].data["reason"] == "timeout"
+
+
+def _with_session(push: dict, session_id: str, module_id: str | None = None) -> dict:
+    """Return a copy of a push for another session, and another unit when given."""
+    copy = deepcopy(push)
+    copy["extra_params"]["session_id"] = session_id
+    if module_id:
+        copy["extra_params"]["data"]["session_description"]["module_id"] = module_id
+    return copy
+
+
+class TestOverlappingCalls:
+    """The end of one call must not end another one that is still ringing."""
+
+    @pytest.mark.parametrize("ending", ["ws_rtc_terminate", "ws_rtc_rescind", "ws_missed_call"])
+    async def test_late_end_of_a_replaced_ring_keeps_the_new_one(
+        self, hass, coordinator, ws_rtc_offer, request, ending
+    ) -> None:
+        """Somebody rings twice: the end of the first ring comes during the second."""
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "first"))
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "second"))
+        events = async_capture_events(hass, EVENT_CALL)
+        signals = []
+        with patch(
+            "custom_components.bticino_intercom.coordinator.async_dispatcher_send",
+            side_effect=lambda *args: signals.append(args),
+        ):
+            await coordinator._process_websocket_event(_with_session(request.getfixturevalue(ending), "first"))
+        await hass.async_block_till_done()
+
+        assert coordinator.active_call["session_id"] == "second"
+        assert signals == []
+        assert events == []
+
+    async def test_a_replaced_ring_ends_once(self, hass, coordinator, ws_rtc_offer) -> None:
+        """An automation waiting for the first ring to end is told that it did."""
+        events = async_capture_events(hass, EVENT_CALL)
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "first"))
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "second"))
+        await hass.async_block_till_done()
+
+        assert [(e.data["type"], e.data["session_id"], e.data.get("reason")) for e in events] == [
+            ("ring", "first", None),
+            ("end", "first", "new_call"),
+            ("ring", "second", None),
+        ]
+
+    async def test_ringing_again_during_a_conversation_does_not_end_it(self, hass, coordinator, ws_rtc_offer) -> None:
+        """The card hangs up on the end event of the call it answered."""
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "first"))
+        coordinator.mark_call_answered(EXTERNAL_UNIT_ID)
+        events = async_capture_events(hass, EVENT_CALL)
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "second"))
+        await hass.async_block_till_done()
+
+        assert [(e.data["type"], e.data["session_id"]) for e in events] == [("ring", "second")]
+
+    @pytest.mark.parametrize("ending", ["ws_rtc_terminate", "ws_rtc_rescind", "ws_missed_call"])
+    async def test_two_entrances_end_separately(self, hass, coordinator, ws_rtc_offer, request, ending) -> None:
+        """Each end turns off the entrance its session belongs to."""
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "front"))
+        await coordinator._process_websocket_event(_with_session(ws_rtc_offer, "back", EXTERNAL_UNIT_2_ID))
+        events = async_capture_events(hass, EVENT_CALL)
+
+        await coordinator._process_websocket_event(_with_session(request.getfixturevalue(ending), "front"))
+        await hass.async_block_till_done()
+        assert coordinator.active_call["session_id"] == "back"
+
+        await coordinator._process_websocket_event(_with_session(request.getfixturevalue(ending), "back"))
+        await hass.async_block_till_done()
+        assert coordinator.active_call is None
+
+        assert [(e.data["type"], e.data["module_id"], e.data["session_id"]) for e in events] == [
+            ("end", EXTERNAL_UNIT_ID, "front"),
+            ("end", EXTERNAL_UNIT_2_ID, "back"),
+        ]
+
+
+class TestCallsThatNobodyEnds:
+    """A call whose end never arrives must not stay active."""
+
+    @staticmethod
+    async def _expire(coordinator: BticinoIntercomCoordinator, freezer, seconds: float) -> None:
+        """Let the watchdog wake up once after the given time."""
+        coordinator._active_calls[EXTERNAL_UNIT_ID]["watchdog"].cancel()
+        freezer.tick(timedelta(seconds=seconds))
+        with (
+            patch(
+                "custom_components.bticino_intercom.coordinator.asyncio.sleep",
+                side_effect=asyncio.CancelledError,
+            ),
+            contextlib.suppress(asyncio.CancelledError),
+        ):
+            await coordinator._call_session_watchdog(EXTERNAL_UNIT_ID)
+        await coordinator.hass.async_block_till_done()
+
+    async def test_the_ring_is_over_after_the_watchdog(self, hass, coordinator, ws_rtc_offer, freezer) -> None:
+        """Otherwise the next live view would answer a call that is long gone."""
+        coordinator.history = MagicMock(async_record_call=AsyncMock(), async_close_call=AsyncMock())
+        await coordinator._process_websocket_event(ws_rtc_offer)
+        events = async_capture_events(hass, EVENT_CALL)
+
+        await self._expire(coordinator, freezer, CALL_RETRANSMIT_WINDOW + 1)
+
+        assert coordinator.active_call is None
+        assert [(e.data["type"], e.data["reason"]) for e in events] == [("end", "timeout")]
+        coordinator.history.async_close_call.assert_awaited_once_with(
+            event_id=SESSION_ID, event_type=EVENT_TYPE_TERMINATED
+        )
+
+    async def test_the_watchdog_waits_for_the_ring_to_finish(self, coordinator, ws_rtc_offer, freezer) -> None:
+        """A ring lasts about 30 s, and its offer may come only once."""
+        await coordinator._process_websocket_event(ws_rtc_offer)
+
+        await self._expire(coordinator, freezer, CALL_SENSOR_TIMEOUT)
+
+        assert coordinator.active_call is not None
+
+    async def test_an_answered_call_has_a_limit_too(self, hass, coordinator, ws_rtc_offer, freezer) -> None:
+        """Its terminate can get lost as well, but a conversation may be long."""
+        await coordinator._process_websocket_event(ws_rtc_offer)
+        coordinator.mark_call_answered(EXTERNAL_UNIT_ID)
+
+        await self._expire(coordinator, freezer, CALL_RETRANSMIT_WINDOW + 1)
+        assert coordinator.active_call is not None
+
+        await self._expire(coordinator, freezer, CALL_SESSION_MAX_DURATION)
+        assert coordinator.active_call is None
+
+    async def test_the_watchdog_of_a_real_offer_keeps_running(self, coordinator, ws_rtc_offer) -> None:
+        """The task starts at once: it must already find the session it watches."""
+        await coordinator._process_websocket_event(ws_rtc_offer)
+
+        assert not coordinator._active_calls[EXTERNAL_UNIT_ID]["watchdog"].done()
+
+
+class TestMissedCallEnd:
+    """A missed call fires ``end`` once, whatever comes first."""
+
+    @staticmethod
+    def _ends(events: list) -> list[tuple]:
+        return [(e.data["session_id"], e.data["reason"]) for e in events if e.data["type"] == "end"]
+
+    async def test_status_only_ring(self, hass, coordinator, ws_incoming_call, ws_missed_call) -> None:
+        """EasyKit and Classe 300 EOS send no terminate for these."""
+        del coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+        events = async_capture_events(hass, EVENT_CALL)
+        await coordinator._process_websocket_event(ws_incoming_call)
+        await coordinator._process_websocket_event(ws_missed_call)
+        await hass.async_block_till_done()
+
+        assert self._ends(events) == [(SESSION_ID, "missed_call")]
+
+    @pytest.mark.parametrize(
+        ("order", "reason"),
+        [
+            (("ws_missed_call", "ws_rtc_terminate"), "missed_call"),
+            (("ws_rtc_terminate", "ws_missed_call"), "terminate"),
+        ],
+    )
+    async def test_with_a_terminate(self, hass, coordinator, ws_rtc_offer, request, order, reason) -> None:
+        events = async_capture_events(hass, EVENT_CALL)
+        await coordinator._process_websocket_event(ws_rtc_offer)
+        for push in order:
+            await coordinator._process_websocket_event(request.getfixturevalue(push))
+        await hass.async_block_till_done()
+
+        assert self._ends(events) == [(SESSION_ID, reason)]
+        assert not coordinator._active_calls
 
 
 class TestStatusPushWithoutRtcOffer:

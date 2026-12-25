@@ -86,9 +86,11 @@ IMAGE_CACHE_SECONDS = 300  # 5 minutes
 
 # --- Call session tracking ---
 # If no "call" retransmissions arrive within this many seconds, the session
-# is closed (fallback for when rescind/terminate never arrives).
-CALL_RETRANSMIT_WINDOW = 15
-# Absolute cap on session duration, last safety net.
+# is closed (fallback for when rescind/terminate never arrives). Longer than
+# the call sensor's own timer, which ends an unanswered ring first.
+CALL_RETRANSMIT_WINDOW = CALL_SENSOR_TIMEOUT + 5
+# Absolute cap on session duration, last safety net. It also ends an answered
+# call whose terminate got lost.
 CALL_SESSION_MAX_DURATION = 180
 # Window during which a session_id is remembered as "recently closed",
 # so duplicate terminate/rescind RTC events (Netatmo push retransmits

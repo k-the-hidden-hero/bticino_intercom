@@ -230,10 +230,11 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
         """Turn the sensor off after timeout."""
         _LOGGER.debug("Executing turn-off callback for %s", self.entity_id)
         self._turn_off_canceller = None
+        session_id = self._ringing.get("session_id")
         self._attr_is_on = False
         self._ringing = {}
         self.async_write_ha_state()
-        self.coordinator.fire_call_timeout(self._module_id)
+        self.coordinator.fire_call_timeout(self._module_id, session_id)
 
     async def async_added_to_hass(self) -> None:
         """Register callbacks when entity is added."""

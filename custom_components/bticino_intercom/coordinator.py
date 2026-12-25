@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -473,10 +473,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         session_id = extra_params.get("session_id")
 
         # For offer: module_id comes from session_description
-        # For terminate/rescind: recover from active_call state
+        # For terminate/rescind: recover it from the call the session belongs to
         calling_module_id = session_desc.get("module_id")
-        if not calling_module_id and self._active_call:
-            calling_module_id = self._active_call.get("module_id")
+        if rtc_action != "offer" and not calling_module_id:
+            if self._is_unknown_session(session_id):
+                # The end of a call that another ring has replaced, or of a
+                # live view: the call in progress goes on.
+                _LOGGER.debug("Ignoring %s for session %s: another call is active", rtc_action, session_id)
+                await self._close_history_event(
+                    session_id,
+                    EVENT_TYPE_ANSWERED_ELSEWHERE if rtc_action == "rescind" else EVENT_TYPE_TERMINATED,
+                )
+                return False
+            calling_module_id = self._module_of_call(session_id)
 
         # Use calling_module_id for display, fall back to device_id (bridge MAC)
         display_id = calling_module_id or device_id
@@ -497,7 +506,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             _LOGGER.info("Incoming call (RTC offer) from %s (%s)", display_name, display_id)
 
+            # A new session from a module that is still ringing replaces it
+            replaced_session_id = None
+            if dedup_id in self._active_calls:
+                _LOGGER.info("New call from module %s replacing existing session", dedup_id)
+                if dedup_id in self._answered_modules:
+                    # Somebody is talking: an end event would make them hang up
+                    self._end_call_session(dedup_id, reason="new_call")
+                else:
+                    replaced_session_id = self._active_calls[dedup_id].get("session_id")
+                    self.end_call(dedup_id, replaced_session_id, "new_call")
+
             # Store active call state for WebRTC signaling
+            self._answered_modules.discard(dedup_id)
             self._active_call = {
                 "session_id": session_id,
                 "tag_id": extra_params.get("tag_id"),
@@ -522,22 +543,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 )
                 _LOGGER.debug("Signaling session set from push offer: session_id=%s", session_id)
 
-            # A new session from a module that is still ringing replaces it
-            if dedup_id in self._active_calls:
-                _LOGGER.info("New call from module %s replacing existing session", dedup_id)
-                self._end_call_session(dedup_id, reason="new_call")
-
-            # New call: open session with watchdog
-            watchdog = self.hass.async_create_background_task(
+            # New call: open session with watchdog. The task starts at once, so
+            # the session it watches has to be there already.
+            session = {
+                "started": now,
+                "last_seen": now,
+                "watchdog": None,
+                "session_id": session_id,
+            }
+            self._active_calls[dedup_id] = session
+            session["watchdog"] = self.hass.async_create_background_task(
                 self._call_session_watchdog(dedup_id),
                 name=f"{DOMAIN} call watchdog - {dedup_id}",
             )
-            self._active_calls[dedup_id] = {
-                "started": now,
-                "last_seen": now,
-                "watchdog": watchdog,
-                "session_id": session_id,
-            }
 
             # Record the call in history (without images for now).
             # If an incoming_call push arrives later with snapshots,
@@ -557,7 +575,6 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             # Dispatch signal for binary sensor
             if calling_module_id:
-                self._answered_modules.discard(calling_module_id)
                 async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, True, calling_module_id)
 
             self._fire_call_event("ring", calling_module_id)
@@ -567,6 +584,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 {"name": f"Incoming Call ({display_name})", "module_id": display_id},
             )
             self._update_last_event(EVENT_TYPE_INCOMING_CALL, display_id, display_name, message, extra_params)
+            await self._close_history_event(replaced_session_id, EVENT_TYPE_TERMINATED)
             return True
 
         if rtc_action == "rescind":
@@ -584,14 +602,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 or session_desc.get("session_id")
                 or self._active_calls.get(calling_module_id or display_id, {}).get("session_id")
             )
-            dedup_id = calling_module_id or display_id
-            self._end_call_session(dedup_id, reason="rescind")
-            if closing_session_id:
-                self._mark_session_closed(closing_session_id)
-            if calling_module_id:
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, calling_module_id)
-            self._fire_call_event("end", calling_module_id, reason="rescind")
-            self._active_call = None
+            self.end_call(calling_module_id, closing_session_id, "rescind")
 
             self.hass.bus.async_fire(
                 EVENT_LOGBOOK_ANSWERED_ELSEWHERE,
@@ -616,14 +627,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 or session_desc.get("session_id")
                 or self._active_calls.get(calling_module_id or display_id, {}).get("session_id")
             )
-            dedup_id = calling_module_id or display_id
-            self._end_call_session(dedup_id, reason="terminate")
-            if closing_session_id:
-                self._mark_session_closed(closing_session_id)
-            if calling_module_id:
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, calling_module_id)
-            self._fire_call_event("end", calling_module_id, reason="terminate")
-            self._active_call = None
+            self.end_call(calling_module_id, closing_session_id, "terminate")
 
             self.hass.bus.async_fire(
                 EVENT_LOGBOOK_TERMINATED,
@@ -652,7 +656,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             return True
         return False
 
-    def _resolve_calling_module(self) -> str | None:
+    def _resolve_calling_module(self, session_id: str | None = None) -> str | None:
         """Return the external unit a status push refers to, if it can be known.
 
         Status pushes carry the bridge MAC in ``device_id``, never the module id
@@ -670,6 +674,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         ``variant`` field: EasyKit modules report a ``type`` and no variant at
         all, and those are exactly the installations this fallback exists for.
         """
+        if module_id := self._module_of_call(session_id):
+            return module_id
         if self._active_call and (active_module_id := self._active_call.get("module_id")):
             return active_module_id
 
@@ -798,16 +804,16 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 self._active_call.get("session_id") if self._active_call else None
             )
             # A terminate may have ended the call already and turned its
-            # entities off.
-            call_was_over = self._is_session_recently_closed(session_id)
-            self._mark_session_closed(session_id)
+            # entities off, or another ring may have taken its place.
+            call_was_over = self._is_session_recently_closed(session_id) or self._is_unknown_session(session_id)
 
-            # Turn off binary sensor — device_id here is the bridge MAC, not the
-            # external unit module_id, so resolve the unit that rang.
-            calling_module = None if call_was_over else self._resolve_calling_module()
+            # device_id here is the bridge MAC, not the external unit
+            # module_id, so resolve the unit that rang.
+            calling_module = None if call_was_over else self._resolve_calling_module(session_id)
             if calling_module:
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, calling_module)
-            self._active_call = None
+                self.end_call(calling_module, session_id, "missed_call")
+            else:
+                self._mark_session_closed(session_id)
 
             self.data[DATA_LAST_EVENT] = {
                 "type": EVENT_TYPE_MISSED_CALL,
@@ -834,7 +840,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             # the rescind came first, the call is already over and its
             # entities are off.
             if not self._is_session_recently_closed(extra_params.get("session_id")):
-                calling_module = self._resolve_calling_module()
+                calling_module = self._resolve_calling_module(extra_params.get("session_id"))
                 if calling_module:
                     self.mark_call_answered(calling_module)
 
@@ -934,6 +940,47 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 )
                 _LOGGER.info("Backfilled call %s from polled events (push not received)", session_id)
 
+    def _module_of_call(self, session_id: str | None) -> str | None:
+        """Return the module whose call this session is, or the active call's without an id."""
+        if session_id is None:
+            return self._active_call.get("module_id") if self._active_call else None
+        for module_id, call in self._active_calls.items():
+            if call.get("session_id") == session_id:
+                return module_id
+        if self._active_call and self._active_call.get("session_id") == session_id:
+            return self._active_call.get("module_id")
+        return None
+
+    def _is_unknown_session(self, session_id: str | None) -> bool:
+        """Return True if there is an active call and this session is not a call we follow."""
+        if session_id is None or self._active_call is None:
+            return False
+        if self._active_call.get("session_id") in (None, session_id):
+            return False
+        return all(call.get("session_id") != session_id for call in self._active_calls.values())
+
+    @callback
+    def end_call(self, module_id: str | None, session_id: str | None, reason: str) -> None:
+        """End one call: its entities go off and it fires one ``end`` event.
+
+        Every way a call can end goes through here, so none of them leaves the
+        call active. Another call may be going on by then, from this unit or
+        another one, and it is left alone.
+        """
+        if module_id is not None:
+            self._end_call_session(module_id, reason=reason)
+        self._mark_session_closed(session_id)
+        if module_id is not None:
+            async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
+        self._fire_call_event("end", module_id, reason=reason, session_id=session_id)
+        active = self._active_call
+        if active is not None and (
+            active.get("session_id") == session_id
+            if session_id is not None and active.get("session_id") is not None
+            else module_id is None or active.get("module_id") in (None, module_id)
+        ):
+            self._active_call = None
+
     def _end_call_session(self, module_id: str, reason: str) -> None:
         """Close an active call session and cancel its watchdog."""
         session = self._active_calls.pop(module_id, None)
@@ -999,49 +1046,41 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         self._answered_modules.add(module_id)
         async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
 
-    def fire_call_timeout(self, module_id: str) -> None:
-        """Fire an end event when a ring nobody answered times out."""
+    @callback
+    def fire_call_timeout(self, module_id: str, session_id: str | None = None) -> None:
+        """End a ring nobody answered. ``session_id`` names one that came without an offer."""
         if module_id in self._answered_modules:
             _LOGGER.debug("Ring timer expired on an answered call for %s; leaving it open", module_id)
             return
-        if self._active_call and self._active_call.get("module_id") == module_id:
-            self._mark_session_closed(self._active_call.get("session_id"))
-        self._fire_call_event("end", module_id, reason="timeout")
-        self._active_call = None
+        if call := self._active_calls.get(module_id):
+            session_id = call.get("session_id")
+        elif self._active_call and self._active_call.get("module_id") == module_id:
+            session_id = self._active_call.get("session_id")
+        self.end_call(module_id, session_id, "timeout")
+        self.hass.async_create_task(self._close_history_event(session_id, EVENT_TYPE_TERMINATED))
 
     async def _call_session_watchdog(self, module_id: str) -> None:
-        """Fallback watchdog: closes the session if rescind/terminate
-        never arrives, or if 'call' retransmissions stop."""
-        try:
-            while True:
-                await asyncio.sleep(CALL_RETRANSMIT_WINDOW)
-                session = self._active_calls.get(module_id)
-                if session is None:
-                    return
-                now = datetime.now(UTC)
-                idle = (now - session["last_seen"]).total_seconds()
-                total = (now - session["started"]).total_seconds()
+        """Close a call whose end never arrives.
 
-                if idle >= CALL_RETRANSMIT_WINDOW:
-                    _LOGGER.info(
-                        "Call session for module %s closed by inactivity (%.1fs)",
-                        module_id,
-                        idle,
-                    )
-                    async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
-                    self._end_call_session(module_id, reason="inactivity")
-                    return
-                if total >= CALL_SESSION_MAX_DURATION:
-                    _LOGGER.warning(
-                        "Call session for module %s closed by hard timeout (%.1fs)",
-                        module_id,
-                        total,
-                    )
-                    async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, False, module_id)
-                    self._end_call_session(module_id, reason="hard_timeout")
-                    return
-        except asyncio.CancelledError:
-            raise
+        The call sensor's timer ends a ring nobody answers. This is the
+        fallback for a ring without such a sensor, and for an answered call
+        whose terminate got lost.
+        """
+        while (session := self._active_calls.get(module_id)) is not None:
+            deadline = session["started"] + timedelta(seconds=CALL_SESSION_MAX_DURATION)
+            if module_id not in self._answered_modules:
+                deadline = min(deadline, session["last_seen"] + timedelta(seconds=CALL_RETRANSMIT_WINDOW))
+            remaining = (deadline - datetime.now(UTC)).total_seconds()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
+            _LOGGER.info("Closing the call from module %s: its end never arrived", module_id)
+            # end_call cancels the session's watchdog, which is this task
+            session["watchdog"] = None
+            session_id = session.get("session_id")
+            self.end_call(module_id, session_id, "timeout")
+            await self._close_history_event(session_id, EVENT_TYPE_TERMINATED)
+            return
 
     @property
     def last_ws_message_time(self) -> datetime | None:

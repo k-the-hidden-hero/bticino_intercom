@@ -3,7 +3,7 @@
 import logging
 from copy import deepcopy
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
@@ -15,6 +15,7 @@ from custom_components.bticino_intercom.const import (
     CALL_SENSOR_TIMEOUT,
     DOMAIN,
     EVENT_CALL,
+    EVENT_TYPE_TERMINATED,
     SIGNAL_CALL_RECEIVED,
 )
 
@@ -157,6 +158,40 @@ async def test_status_only_reject_after_timeout_is_a_no_op(hass, live_ring, ws_i
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"
     assert not events
+
+
+async def test_status_only_ring_times_out_once(hass, live_ring, ws_incoming_call, ws_missed_call, freezer):
+    """The end event names the ring, and a missed_call that comes later adds no second one."""
+    coord, _ = live_ring
+    del coord.data["modules"][EXTERNAL_UNIT_2_ID]
+    events = async_capture_events(hass, EVENT_CALL)
+    await coord._process_websocket_event(ws_incoming_call)
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    await coord._process_websocket_event(ws_missed_call)
+    await hass.async_block_till_done()
+    assert [(e.data["session_id"], e.data["reason"]) for e in events if e.data["type"] == "end"] == [
+        (SESSION_ID, "timeout")
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["reject", "timeout"])
+async def test_a_ring_ended_here_is_closed_in_the_history(hass, live_ring, ws_rtc_offer, freezer, outcome):
+    """The device's own terminate is dropped as a copy, so nothing else closes the record."""
+    coord, _ = live_ring
+    coord.history = MagicMock(async_record_call=AsyncMock(), async_close_call=AsyncMock())
+    await coord._process_websocket_event(ws_rtc_offer)
+    await hass.async_block_till_done()
+    if outcome == "reject":
+        await hass.services.async_call(DOMAIN, "reject_call", {"entry_id": coord.entry.entry_id}, blocking=True)
+    else:
+        freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
+        async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    coord.history.async_close_call.assert_awaited_once_with(event_id=SESSION_ID, event_type=EVENT_TYPE_TERMINATED)
+    coord.history = None
 
 
 async def test_next_ring_does_not_inherit_a_session_or_image(hass, live_ring, ws_incoming_call):

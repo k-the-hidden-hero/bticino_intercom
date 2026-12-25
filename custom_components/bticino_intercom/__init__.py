@@ -41,6 +41,7 @@ from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from .auth import async_with_auth_retry
 from .const import (
     DOMAIN,
+    EVENT_TYPE_TERMINATED,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
     TOKEN_STORAGE_VERSION,
@@ -354,9 +355,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 return
         else:
             _LOGGER.debug("reject_call: the call has no signaling session, nothing to terminate")
-        coord._mark_session_closed(ring_session_id)
-        coord._fire_call_event("end", module_id, reason="rejected", session_id=ring_session_id)
-        coord._active_call = None
+        coord.end_call(module_id, ring_session_id, "rejected")
+        await coord._close_history_event(ring_session_id, EVENT_TYPE_TERMINATED)
 
     hass.services.async_register(DOMAIN, "reject_call", _async_reject_call)
 
