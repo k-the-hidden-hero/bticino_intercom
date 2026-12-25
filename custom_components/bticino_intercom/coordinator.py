@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,7 +16,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from pybticino import AsyncAccount, SignalingClient, WebsocketClient
 from pybticino.exceptions import ApiError, AuthError
 
-from .auth import async_with_auth_retry, is_invalid_token_error
+from .auth import async_with_auth_retry
 from .const import (
     CALL_RETRANSMIT_WINDOW,
     CALL_SESSION_MAX_DURATION,
@@ -200,8 +201,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 # An empty topology is a degraded cloud response, not a real
                 # "no homes" state (the config entry was created by selecting
                 # one of this account's homes). Reporting success with empty
-                # data would let platform setup run with zero modules and
-                # destructively clean up registered entities (issue #68).
+                # data would let platform setup run with zero modules (#68).
                 self._consecutive_transient_errors += 1
                 if (
                     self.data
@@ -222,6 +222,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             selected_home_obj = self.account.homes[self.home_id]
             homes_data[self.home_id] = selected_home_obj.raw_data
+            self._home_name = selected_home_obj.raw_data.get("name") or self._home_name
 
             for module_obj in selected_home_obj.modules:
                 modules_data[module_obj.id] = module_obj.raw_data
@@ -275,20 +276,15 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 bridge_module.raw_data if bridge_module is not None else modules_data.get(self._main_device_id, {})
             )
 
-            # Fetch Status Data
-            try:
-                status_data = await self.account.async_get_home_status(self.home_id)
-                modules_status = status_data.get("body", {}).get("home", {}).get("modules", [])
-            except AuthError:
-                raise
-            except ApiError as err:
-                if is_invalid_token_error(err):
-                    raise
-                _LOGGER.warning("Failed to fetch status for home %s: %s", self.home_id, err)
-                modules_status = []
+            status = await self._async_read("status", self.account.async_get_home_status(self.home_id))
+            events = await self._async_read("events", self.account.async_get_events(self.home_id, size=20))
+            if status is None and events is None:
+                # The topology is read once an hour, so between two reads this
+                # is the only sign of an outage: count the poll as failed.
+                raise ConnectionError("neither the status nor the events could be read")
 
             # Update modules with status data
-            for module_status_update in modules_status:
+            for module_status_update in (status or {}).get("body", {}).get("home", {}).get("modules", []):
                 module_id = module_status_update.get("id")
                 if module_id and module_id in modules_data:
                     for key, value in module_status_update.items():
@@ -306,24 +302,15 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 sw_version=str(bridge_raw.get("firmware_name") or bridge_raw.get("firmware_revision", "Unknown")),
             )
 
-            # Fetch Events
-            events_history_data = {}
-            try:
-                events_data = await self.account.async_get_events(self.home_id, size=20)
-                events_history_data[self.home_id] = events_data.get("body", {}).get("home", {}).get("events", [])
-            except AuthError:
-                raise
-            except ApiError as err:
-                if is_invalid_token_error(err):
-                    raise
-                _LOGGER.warning("Failed to fetch events for home %s: %s", self.home_id, err)
-                events_history_data[self.home_id] = []
-
-            try:
-                await self._backfill_history(events_history_data[self.home_id], modules_data)
-            except Exception:
-                # History is a convenience; never let it fail the poll.
-                _LOGGER.exception("Failed to backfill call history from polled events")
+            events_history_data = self.data.get("events_history", {})
+            if events is not None:
+                polled_events = events.get("body", {}).get("home", {}).get("events", [])
+                events_history_data = {self.home_id: polled_events}
+                try:
+                    await self._backfill_history(polled_events, modules_data)
+                except Exception:
+                    # History is a convenience; never let it fail the poll.
+                    _LOGGER.exception("Failed to backfill call history from polled events")
 
             final_data = {
                 "homes": homes_data,
@@ -331,10 +318,6 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 "events_history": events_history_data,
                 DATA_LAST_EVENT: self.data.get(DATA_LAST_EVENT, {}),
             }
-
-            if "name" in final_data["homes"][self.home_id]:
-                self._home_name = final_data["homes"][self.home_id]["name"]
-                _LOGGER.debug("Home name set to: %s", self._home_name)
 
             # Successful update: reset transient error counter
             self._consecutive_transient_errors = 0
@@ -349,7 +332,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             # The outer wrapper distinguishes credential rejection from outages.
             raise
         except (ApiError, TimeoutError, OSError, ConnectionError) as err:
-            if isinstance(err, ApiError) and is_invalid_token_error(err):
+            if isinstance(err, ApiError) and err.token_rejected:
                 raise
             self._consecutive_transient_errors += 1
             # Transient errors: return last known data for the first few
@@ -379,6 +362,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.exception("Unexpected error during data fetch")
             raise UpdateFailed(f"Unexpected error: {err}") from err
+
+    async def _async_read(self, what: str, request: Awaitable[dict[str, Any]]) -> dict[str, Any] | None:
+        """Return the cloud's answer, or None when it failed to give one.
+
+        A rejected token or login still raises, for ``async_with_auth_retry``.
+        """
+        try:
+            return await request
+        except ApiError as err:
+            if err.token_rejected:
+                raise
+            _LOGGER.warning("Failed to read the %s of home %s: %s", what, self.home_id, err)
+            return None
 
     def _fire_call_event(
         self,

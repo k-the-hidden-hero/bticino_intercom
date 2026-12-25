@@ -218,7 +218,7 @@ As a fallback, the integration also polls the API every 5 minutes. If the WebSoc
 
 To keep the connection alive, the integration **re-subscribes every hour** with a refreshed OAuth token on the existing connection — the same approach used by the official Android app. This prevents disconnections from token expiry.
 
-A **watchdog** monitors WebSocket health: if no messages are received for 10 minutes, the connection is flagged as stale and forcefully reconnected. During temporary cloud outages, entities remain available with their last known state instead of going unavailable.
+A **watchdog** monitors WebSocket health: if no messages are received for 10 minutes, the connection is flagged as stale and forcefully reconnected. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again.
 
 ### Data flow
 
