@@ -5,7 +5,8 @@ blueprint:
     doorbell rings. Select any number of locks to show as action buttons —
     their names are used as button labels automatically. Uses the Android
     alarm audio stream so the notification sounds even when the phone is
-    on silent/mute. Android allows a maximum of 3 action buttons.
+    on silent/mute. Android allows a maximum of 3 action buttons. The buttons
+    open the doors for 5 minutes after the ring, also while you talk.
   domain: automation
   source_url: https://github.com/k-the-hidden-hero/bticino_intercom/blob/main/blueprints/automation/doorbell_actionable_notification.yaml
   input:
@@ -52,12 +53,13 @@ blueprint:
       description: >
         Select the locks to show as action buttons. Each lock's friendly name
         becomes the button label. Android supports a maximum of 3 buttons.
+        Choose the locks themselves: a device or an area gives no button.
       selector:
         target:
           entity:
             domain: lock
 
-mode: single
+mode: parallel
 max_exceeded: silent
 
 trigger:
@@ -66,18 +68,20 @@ trigger:
     to: "on"
 
 variables:
+  call_sensor: !input call_sensor
   camera_entity: !input snapshot_camera
   lock_target: !input door_locks
-  lock_entities: "{{ lock_target.entity_id | default([]) }}"
-  actions_list: >-
-    {% set ns = namespace(items=[]) %}
-    {% for eid in lock_entities[:3] %}
-      {% set name = state_attr(eid, 'friendly_name') or eid %}
-      {% set ns.items = ns.items + [{"action": "BTICINO_UNLOCK_" ~ loop.index, "title": name}] %}
-    {% endfor %}
-    {{ ns.items }}
+  # A single lock is saved as a string
+  lock_entities: "{{ [lock_target.entity_id | default([])] | flatten }}"
+  # One tag per entrance; hashed because iOS allows 64 characters
+  tag: "bticino_doorbell_{{ call_sensor | md5 }}"
 
 action:
+  - alias: "Wait for the photo of this ring, which can come after the ring"
+    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).snapshot_url is defined }}"
+    timeout:
+      seconds: 5
+
   - alias: "Send notification with snapshot and action buttons"
     domain: mobile_app
     type: notify
@@ -86,7 +90,7 @@ action:
     message: !input notification_message
     data:
       image: /api/camera_proxy/{{ camera_entity }}
-      tag: bticino_doorbell
+      tag: "{{ tag }}"
       ttl: 0
       priority: high
       importance: high
@@ -94,40 +98,60 @@ action:
       visibility: public
       push:
         interruption-level: time-sensitive
-      actions: "{{ actions_list }}"
+      # context.id is different at every ring, so a tap opens this door only
+      actions: >-
+        {% set ns = namespace(items=[]) %}
+        {% for eid in lock_entities[:3] %}
+          {% set name = state_attr(eid, 'friendly_name') or eid %}
+          {% set ns.items = ns.items + [{"action": "BTICINO_UNLOCK_" ~ context.id ~ "_" ~ loop.index0, "title": name}] %}
+        {% endfor %}
+        {{ ns.items }}
 
-  - alias: "Wait for user action or timeout"
+  - alias: "Wait for a tap on a door"
     wait_for_trigger:
       - platform: event
         event_type: mobile_app_notification_action
         event_data:
-          action: BTICINO_UNLOCK_1
+          action: "BTICINO_UNLOCK_{{ context.id }}_0"
       - platform: event
         event_type: mobile_app_notification_action
         event_data:
-          action: BTICINO_UNLOCK_2
+          action: "BTICINO_UNLOCK_{{ context.id }}_1"
       - platform: event
         event_type: mobile_app_notification_action
         event_data:
-          action: BTICINO_UNLOCK_3
-      - platform: state
-        entity_id: !input call_sensor
-        to: "off"
+          action: "BTICINO_UNLOCK_{{ context.id }}_2"
     timeout:
-      seconds: 30
-    continue_on_timeout: true
+      minutes: 5
+    continue_on_timeout: false
 
-  - alias: "Unlock the requested door"
-    if:
-      - condition: template
-        value_template: >-
-          {{ wait.trigger is not none and
-             wait.trigger.platform == 'event' and
-             wait.trigger.event.data.action is defined and
-             wait.trigger.event.data.action.startswith('BTICINO_UNLOCK_') }}
-    then:
-      - variables:
-          lock_index: "{{ (wait.trigger.event.data.action | replace('BTICINO_UNLOCK_', '') | int) - 1 }}"
+  - variables:
+      door_lock: "{{ lock_entities[wait.trigger.idx | int] }}"
+      opened: false
+
+  - alias: "Open the requested door"
+    continue_on_error: true
+    sequence:
       - action: lock.unlock
         target:
-          entity_id: "{{ lock_entities[lock_index] }}"
+          entity_id: "{{ door_lock }}"
+      # Home Assistant skips an unavailable lock without an error
+      - variables:
+          opened: "{{ has_value(door_lock) }}"
+
+  - alias: "Say so if the door did not open"
+    if: "{{ not opened }}"
+    then:
+      - domain: mobile_app
+        type: notify
+        device_id: !input notify_device
+        title: "Door Not Opened"
+        message: "{{ state_attr(door_lock, 'friendly_name') or door_lock }} did not open"
+        data:
+          tag: "{{ tag }}"
+          ttl: 0
+          priority: high
+          importance: high
+          channel: alarm_stream
+          push:
+            interruption-level: time-sensitive
