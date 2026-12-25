@@ -1016,8 +1016,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         call's image. Polled call events carry the same ``session_id`` the
         push path keys records on, so a call that did arrive by push is not
         recorded twice: it only gets what it lacks, the photo that could not be
-        downloaded then or how it ended. Calls beyond the history's limits are left out, or each poll
-        would bring back what the retention deleted.
+        downloaded then or how it ended. Calls beyond the history's limits are
+        left out, or each poll would bring back what the retention deleted.
         """
         if self.history is None:
             return
@@ -1054,6 +1054,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             or self.is_open(session_id)
             or self._is_session_recently_closed(session_id)
         )
+        answered = last_step["type"] == EVENT_TYPE_ACCEPTED_CALL
+        if answered and record is not None and record.get("event_type") == EVENT_TYPE_TERMINATED:
+            # Up to 2.0.5-rc11, hanging up stored an answered call as missed.
+            ended = False
         if ended and (self.history.has_photo(session_id) or not photo["snapshot_url"]):
             return
         module_id = event["module_id"]
@@ -1066,13 +1070,12 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         )
         if ended:
             return
-        answered = last_step["type"] == EVENT_TYPE_ACCEPTED_CALL
         await self.history.async_close_call(
             event_id=session_id,
             event_type=EVENT_TYPE_ANSWERED_ELSEWHERE if answered else EVENT_TYPE_MISSED_CALL,
-            ended_at=int(last_step.get("time") or timestamp),
+            ended_at=(record or {}).get("ended_at") or int(last_step.get("time") or timestamp),
         )
-        _LOGGER.info("Backfilled call %s from polled events (push not received)", session_id)
+        _LOGGER.info("Backfilled call %s from polled events", session_id)
 
     def _mark_session_closed(self, session_id: str | None) -> None:
         """Record session_id as recently closed (for terminate/rescind dedup).

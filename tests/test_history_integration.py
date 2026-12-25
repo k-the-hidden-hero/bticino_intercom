@@ -241,3 +241,43 @@ async def test_retention_runs_at_setup_and_once_a_day(
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(days=2, minutes=2))
         await hass.async_block_till_done()
         assert retention.await_count == 2
+
+
+async def test_a_poll_repairs_an_answered_call_stored_as_missed(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+) -> None:
+    """Up to 2.0.5-rc11, hanging up stored an answered call as terminated, which reads as missed."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    history = coordinator.history
+    now = int(dt_util.utcnow().timestamp())
+    for session_id in ("answered", "not-answered"):
+        await history.async_record_call(
+            event_id=session_id,
+            module_id=EXT_UNIT_MODULE_ID,
+            module_name="Strada",
+            snapshot_url=None,
+            vignette_url=None,
+            event_timestamp=now - 600,
+        )
+        await history.async_close_call(event_id=session_id, event_type="terminated", ended_at=now - 500)
+    polled = [
+        {
+            "module_id": EXT_UNIT_MODULE_ID,
+            "time": now - 600,
+            "subevents": [{"type": outcome, "session_id": session_id, "time": now - 590}],
+        }
+        for session_id, outcome in (("answered", "accepted_call"), ("not-answered", "missed_call"))
+    ]
+
+    await coordinator._backfill_history(polled, {})
+
+    repaired = history.get_event("answered")
+    assert repaired["answered"] is True
+    assert repaired["event_type"] == "answered_elsewhere"
+    assert repaired["ended_at"] == now - 500
+    assert history.get_event("not-answered")["answered"] is False
+
+    with patch.object(history, "async_close_call", AsyncMock()) as close:
+        await coordinator._backfill_history(polled, {})
+    close.assert_not_awaited()
