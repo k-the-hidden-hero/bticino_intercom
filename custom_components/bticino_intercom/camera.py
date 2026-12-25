@@ -33,7 +33,7 @@ except ImportError:  # older releases have no native two-way audio
 
 from .const import DOMAIN, IMAGE_CACHE_SECONDS, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
-from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
+from .utils import format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,7 +100,6 @@ async def async_setup_entry(
     # addressed to the bridge's own module id instead of an external unit.
     entities.append(BticinoCallHomeCamera(coordinator, account, signaling_client))
 
-    cleanup_orphaned_entities(hass, entry.entry_id, "camera", entities)
     async_add_entities(entities)
 
 

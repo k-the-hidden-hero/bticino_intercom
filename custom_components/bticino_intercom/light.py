@@ -1,11 +1,12 @@
 """Platform for light integration."""
 
-import logging
 from typing import Any, ClassVar
 
 from homeassistant.components.light import ColorMode, LightEntity
+from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
@@ -13,10 +14,8 @@ from .const import (
     SUBTYPE_STAIRCASE_LIGHT,
 )
 from .coordinator import BticinoIntercomCoordinator
-from .entity import BticinoEntity
-from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
-
-_LOGGER = logging.getLogger(__name__)
+from .entity import BticinoCommandEntity
+from .utils import get_module_subtype, remove_replaced_entity
 
 
 async def async_setup_entry(
@@ -25,39 +24,20 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up BTicino lights based on config entry."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    if entry.options.get("light_as_lock", False):
+        return  # The lock platform represents them
 
-    light_as_lock = entry.options.get("light_as_lock", False)
-
+    coordinator: BticinoIntercomCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     entities = []
-    if coordinator.data and "modules" in coordinator.data:
-        _LOGGER.debug("Light Setup: Found %d modules in coordinator data.", len(coordinator.data["modules"]))
-        for module_id, module_data in coordinator.data["modules"].items():
-            subtype = get_module_subtype(module_data)
+    for module_id, module_data in coordinator.data["modules"].items():
+        if get_module_subtype(module_data) == SUBTYPE_STAIRCASE_LIGHT:
+            remove_replaced_entity(hass, LOCK_DOMAIN, f"{entry.entry_id}_light_as_lock_{module_id}")
+            entities.append(BticinoLight(coordinator, module_id))
 
-            if subtype == SUBTYPE_STAIRCASE_LIGHT and not light_as_lock:
-                _LOGGER.debug(
-                    "Found light module %s, representing as standard light.",
-                    module_id,
-                )
-                entities.append(BticinoLight(coordinator, module_id))
-            elif subtype == SUBTYPE_STAIRCASE_LIGHT and light_as_lock:
-                _LOGGER.debug(
-                    "Found light module %s, but configured as lock. Skipping light entity creation.",
-                    module_id,
-                )
-            elif subtype:
-                _LOGGER.debug(
-                    "Light Setup: Module %s subtype '%s' did not match expected light subtype.", module_id, subtype
-                )
-    if not entities:
-        _LOGGER.debug("No BTicino light modules found or configured to be represented as light")
-
-    cleanup_orphaned_entities(hass, entry.entry_id, "light", entities)
     async_add_entities(entities)
 
 
-class BticinoLight(BticinoEntity, LightEntity):
+class BticinoLight(BticinoCommandEntity, LightEntity):
     """Representation of a BTicino light."""
 
     _attr_icon = "mdi:light-recessed"
@@ -67,94 +47,37 @@ class BticinoLight(BticinoEntity, LightEntity):
     def __init__(self, coordinator: BticinoIntercomCoordinator, module_id: str) -> None:
         """Initialize the light."""
         super().__init__(coordinator, module_id)
-        module_data = coordinator.data.get("modules", {}).get(module_id, {})
-        self._attr_name = module_data.get("name", "Light")
+        self._attr_name = self._module.get("name", "Light")
         self._attr_unique_id = f"{coordinator.entry.entry_id}_light_{module_id}"
-        self._attr_is_on = bool(module_data.get("status") == "on")
+        self._attr_is_on = self._polled_is_on
 
     @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        if not self.coordinator.last_update_success:
-            return False
-        module_data = self.coordinator.data.get("modules", {}).get(self._module_id)
-        if not module_data:
-            return False
-        return module_data.get("reachable", True)
-
-    @property
-    def is_on(self) -> bool:
-        """Return true if light is on."""
-        return self._attr_is_on
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return device specific state attributes."""
-        if not self.coordinator.data or "modules" not in self.coordinator.data:
-            return None
-        module_data = self.coordinator.data["modules"].get(self._module_id)
-        if not module_data:
-            return None
-
-        attrs = {
-            "module_id": self._module_id,
-            "reachable": module_data.get("reachable"),
-            "last_used": format_timestamp_iso(module_data.get("last_user_interaction")),
-        }
-        return {k: v for k, v in attrs.items() if v is not None}
+    def _polled_is_on(self) -> bool:
+        """Return the state the last poll reported."""
+        return self._module.get("status") == "on"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the light on with optimistic update."""
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for light %s", self._module_id)
-            return
-
-        self._attr_is_on = True
-        self.async_write_ha_state()
-
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": True},
-                timezone=self.hass.config.time_zone,
-            )
-            await self.coordinator.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Failed to turn on light %s: %s", self._module_id, err)
-            self._attr_is_on = False
-            self.async_write_ha_state()
+        """Turn the light on."""
+        await self._async_command(is_on=True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the light off with optimistic update."""
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for light %s", self._module_id)
-            return
+        """Turn the light off."""
+        await self._async_command(is_on=False)
 
-        self._attr_is_on = False
+    async def _async_command(self, *, is_on: bool) -> None:
+        """Show the new state at once, and the polled one again if the command fails."""
+        self._attr_is_on = is_on
         self.async_write_ha_state()
-
         try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": False},
-                timezone=self.hass.config.time_zone,
-            )
-            await self.coordinator.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Failed to turn off light %s: %s", self._module_id, err)
-            self._attr_is_on = True
+            await self._async_send_state({"on": is_on})
+        except HomeAssistantError:
+            self._attr_is_on = self._polled_is_on
             self.async_write_ha_state()
+            raise
+        await self.coordinator.async_request_refresh()
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        module_data = self.coordinator.data.get("modules", {}).get(self._module_id, {})
-        new_state = bool(module_data.get("status") == "on")
-        if self._attr_is_on != new_state:
-            _LOGGER.debug("Light %s state updated to %s", self.entity_id, new_state)
-            self._attr_is_on = new_state
+        self._attr_is_on = self._polled_is_on
         self.async_write_ha_state()
