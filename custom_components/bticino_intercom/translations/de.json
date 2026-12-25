@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Rufenden Eingang öffnen"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Nicht stören",

@@ -8,6 +8,7 @@ TOKEN_STORAGE_VERSION = 1
 PLATFORMS: list[Platform] = [
     Platform.LOCK,
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.SENSOR,
     Platform.LIGHT,
     Platform.CAMERA,

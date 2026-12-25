@@ -937,6 +937,8 @@ class BticinoWebRTCCamera(_VisitorCamera):
             # A camera-less target answers without a video section; Chrome
             # rejects such an answer outright, so restore the shape.
             viewer.send_message(WebRTCAnswer(answer=self._align_answer_with_offer(sdp, offer_sdp)))
+            if self._module_id != device_id:  # Call Home is no entrance.
+                self.coordinator.async_set_live_view(self._module_id, True)
             # Device has processed our offer and replied — safe to send ICE candidates now
             await self._start_candidates(viewer)
 
@@ -1137,6 +1139,7 @@ class BticinoWebRTCCamera(_VisitorCamera):
         _LOGGER.info("Closing WebRTC session for %s (signaling_session=%s)", self._module_id, viewer.device_session)
         self._viewer = None
         viewer.cancel_task()
+        self.coordinator.async_set_live_view(self._module_id, False)
         if viewer.device_session:
             task = self.hass.async_create_task(self._terminate(viewer.device_session))
             self._terminates.add(task)

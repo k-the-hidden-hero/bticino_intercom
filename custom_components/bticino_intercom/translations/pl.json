@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Otwórz dzwoniące wejście"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Nie przeszkadzać",

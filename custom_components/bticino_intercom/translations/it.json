@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Apri l'ingresso che chiama"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Non disturbare",

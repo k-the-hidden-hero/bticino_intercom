@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "कॉल करने वाला प्रवेश द्वार खोलें"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "परेशान न करें",

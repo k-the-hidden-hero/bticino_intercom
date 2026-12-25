@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "呼び出し中の玄関を開ける"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "おやすみモード",
