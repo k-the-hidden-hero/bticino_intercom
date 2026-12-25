@@ -104,50 +104,20 @@ class BticinoLight(BticinoEntity, LightEntity):
         return {k: v for k, v in attrs.items() if v is not None}
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the light on with optimistic update."""
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for light %s", self._module_id)
-            return
-
-        self._attr_is_on = True
-        self.async_write_ha_state()
-
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": True},
-                timezone=self.hass.config.time_zone,
-            )
-            await self.coordinator.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Failed to turn on light %s: %s", self._module_id, err)
-            self._attr_is_on = False
-            self.async_write_ha_state()
+        """Turn the light on."""
+        await self._async_switch(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the light off with optimistic update."""
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for light %s", self._module_id)
-            return
+        """Turn the light off."""
+        await self._async_switch(False)
 
-        self._attr_is_on = False
+    async def _async_switch(self, on: bool) -> None:
+        """Send the command, then show the new state without waiting for a poll."""
+        await self._async_send_command({"on": on})
+
+        self._attr_is_on = on
         self.async_write_ha_state()
-
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": False},
-                timezone=self.hass.config.time_zone,
-            )
-            await self.coordinator.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Failed to turn off light %s: %s", self._module_id, err)
-            self._attr_is_on = True
-            self.async_write_ha_state()
+        await self.coordinator.async_request_refresh()
 
     @callback
     def _handle_coordinator_update(self) -> None:

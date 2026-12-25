@@ -114,66 +114,32 @@ class BticinoLock(BticinoEntity, LockEntity):
         return {k: v for k, v in attrs.items() if v is not None}
 
     async def async_unlock(self, **kwargs: Any) -> None:
-        """Unlock the lock with optimistic state and timer."""
-        if self._relock_canceller:
-            self._relock_canceller()
-            self._relock_canceller = None
+        """Unlock the lock, and show it locked again after a moment."""
+        await self._async_send_command({"lock": False})
 
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for lock %s", self._module_id)
-            return
-
+        self._cancel_relock()
         self._attr_is_locked = False
         self._last_unlocked = datetime.now(UTC).isoformat()
-        self.async_write_ha_state()
-
         self._relock_canceller = async_call_later(self.hass, LOCK_RELOCK_DELAY, self._relock_callback)
-
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"lock": False},
-                timezone=self.hass.config.time_zone,
-            )
-        except Exception as err:
-            _LOGGER.error("Failed to unlock %s: %s", self._module_id, err)
-            if self._relock_canceller:
-                self._relock_canceller()
-                self._relock_canceller = None
-            self._attr_is_locked = True
-            self.async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_open(self, **kwargs: Any) -> None:
         """Open (unlatch) the door — a momentary unlock pulse."""
         await self.async_unlock(**kwargs)
 
     async def async_lock(self, **kwargs: Any) -> None:
-        """Lock the lock with optimistic state."""
-        if self._relock_canceller:
-            self._relock_canceller()
-            self._relock_canceller = None
+        """Lock the lock."""
+        await self._async_send_command({"lock": True})
 
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for lock %s", self._module_id)
-            return
-
+        self._cancel_relock()
         self._attr_is_locked = True
         self.async_write_ha_state()
 
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"lock": True},
-                timezone=self.hass.config.time_zone,
-            )
-        except Exception as err:
-            _LOGGER.error("Failed to lock %s: %s", self._module_id, err)
-            self._attr_is_locked = False
-            self.async_write_ha_state()
+    def _cancel_relock(self) -> None:
+        """Stop the timer of an earlier unlock."""
+        if self._relock_canceller:
+            self._relock_canceller()
+            self._relock_canceller = None
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -248,34 +214,12 @@ class BticinoLightAsLock(BticinoEntity, LockEntity):
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock the door (turn on the light)."""
-        _LOGGER.debug("Unlocking %s (turning light ON)", self.entity_id)
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for lock %s", self._module_id)
-            return
+        await self._async_send_command({"on": True})
 
-        if self._relock_canceller:
-            self._relock_canceller()
-            self._relock_canceller = None
-
+        self._cancel_relock()
         self._attr_is_locked = False
+        self._relock_canceller = async_call_later(self.hass, LOCK_RELOCK_DELAY, self._relock_callback)
         self.async_write_ha_state()
-
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": True},
-                timezone=self.hass.config.time_zone,
-            )
-            self._relock_canceller = async_call_later(self.hass, LOCK_RELOCK_DELAY, self._relock_callback)
-        except Exception as err:
-            _LOGGER.error("Failed to unlock %s: %s", self.entity_id, err)
-            if self._relock_canceller:
-                self._relock_canceller()
-                self._relock_canceller = None
-            self._attr_is_locked = True
-            self.async_write_ha_state()
 
     async def async_open(self, **kwargs: Any) -> None:
         """Open the door (turn on the light) — a momentary pulse."""
@@ -283,30 +227,17 @@ class BticinoLightAsLock(BticinoEntity, LockEntity):
 
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the door (turn off the light)."""
-        _LOGGER.debug("Locking %s (turning light OFF)", self.entity_id)
-        if not self._bridge_id:
-            _LOGGER.error("Bridge ID not found for lock %s", self._module_id)
-            return
+        await self._async_send_command({"on": False})
 
-        if self._relock_canceller:
-            self._relock_canceller()
-            self._relock_canceller = None
-
+        self._cancel_relock()
         self._attr_is_locked = True
         self.async_write_ha_state()
 
-        try:
-            await self.coordinator.account.async_set_module_state(
-                home_id=self.coordinator.home_id,
-                module_id=self._module_id,
-                bridge_id=self._bridge_id,
-                state={"on": False},
-                timezone=self.hass.config.time_zone,
-            )
-        except Exception as err:
-            _LOGGER.error("Failed to lock %s: %s", self.entity_id, err)
-            self._attr_is_locked = False
-            self.async_write_ha_state()
+    def _cancel_relock(self) -> None:
+        """Stop the timer of an earlier unlock."""
+        if self._relock_canceller:
+            self._relock_canceller()
+            self._relock_canceller = None
 
     @callback
     def _handle_coordinator_update(self) -> None:

@@ -317,7 +317,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 if is_invalid_token_error(err):
                     raise
                 _LOGGER.warning("Failed to fetch events for home %s: %s", self.home_id, err)
-                events_history_data[self.home_id] = []
+                # Keep the last known calls: an empty list would reset the call
+                # sensors until the next poll, as if nobody had ever rung.
+                events_history_data[self.home_id] = self.data.get("events_history", {}).get(self.home_id, [])
 
             try:
                 await self._backfill_history(events_history_data[self.home_id], modules_data)

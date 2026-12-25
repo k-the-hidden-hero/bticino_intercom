@@ -1656,3 +1656,21 @@ class TestTopologyRefresh:
         await coordinator._async_update_data()
 
         assert coordinator.account.async_update_topology.await_count == 2
+
+
+async def test_a_failed_events_request_keeps_the_last_known_calls(
+    coordinator: BticinoIntercomCoordinator, mock_modules_data: dict
+) -> None:
+    """An empty list would show no calls until the next poll."""
+    coordinator.data = {"homes": {}, "modules": {}, "last_event": {}, "events_history": {}}
+    _arm_topology(coordinator, mock_modules_data)
+    events = [{"id": "event_1"}]
+    coordinator.account.async_get_events = AsyncMock(
+        side_effect=[{"body": {"home": {"events": events}}}, ApiError(503, "Service unavailable")]
+    )
+
+    coordinator.data = await coordinator._async_update_data()
+    coordinator.data = await coordinator._async_update_data()
+
+    assert coordinator.account.async_get_events.await_count == 2
+    assert coordinator.data["events_history"][coordinator.home_id] == events

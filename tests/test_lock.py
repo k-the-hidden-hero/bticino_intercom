@@ -7,12 +7,15 @@ from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
 from homeassistant.components.lock import LockState
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import BRIDGE_MAC, LIGHT_MODULE_ID, LOCK_MODULE_ID
+from .conftest import BRIDGE_MAC, LIGHT_MODULE_ID, LOCK_MODULE_ID, _setup_integration
 
 
 def _get_coordinator(hass: HomeAssistant, entry: MockConfigEntry):
@@ -176,26 +179,45 @@ async def test_lock_lock_service(
     )
 
 
-async def test_lock_unlock_api_error_reverts(
+@pytest.mark.parametrize("light_as_lock", [False, True])
+@pytest.mark.parametrize("service", ["unlock", "open", "lock"])
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_a_failed_command_is_reported_and_changes_nothing(
     hass: HomeAssistant,
-    mock_setup_entry: MockConfigEntry,
+    mock_config_entry_light_as_lock: MockConfigEntry,
+    mock_auth_handler,
     mock_account: AsyncMock,
+    mock_websocket_client,
+    mock_signaling_client,
+    service: str,
+    light_as_lock: bool,
 ) -> None:
-    """Test that unlock reverts to locked on API error."""
-    entity_id = next(s for s in hass.states.async_entity_ids(LOCK_DOMAIN) if "light_as_lock" not in s)
-
+    """Whoever opens the door has to know that it stayed closed."""
+    await _setup_integration(
+        hass,
+        mock_config_entry_light_as_lock,
+        mock_auth_handler,
+        mock_account,
+        mock_websocket_client,
+        mock_signaling_client,
+    )
+    registry = er.async_get(hass)
+    entity_id = next(
+        s
+        for s in hass.states.async_entity_ids(LOCK_DOMAIN)
+        if ("light_as_lock" in registry.async_get(s).unique_id) is light_as_lock
+    )
+    before = hass.states.get(entity_id).state
+    states = []
+    async_track_state_change_event(hass, entity_id, lambda event: states.append(event.data["new_state"].state))
     mock_account.async_set_module_state.side_effect = ApiError(500, "Network error")
 
-    await hass.services.async_call(
-        LOCK_DOMAIN,
-        "unlock",
-        {ATTR_ENTITY_ID: entity_id},
-        blocking=True,
-    )
+    with pytest.raises(HomeAssistantError, match="did not reach the intercom"):
+        await hass.services.async_call(LOCK_DOMAIN, service, {ATTR_ENTITY_ID: entity_id}, blocking=True)
     await hass.async_block_till_done()
 
-    state = hass.states.get(entity_id)
-    assert state.state == LockState.LOCKED
+    assert hass.states.get(entity_id).state == before
+    assert states == []
 
 
 async def test_lock_extra_attributes(

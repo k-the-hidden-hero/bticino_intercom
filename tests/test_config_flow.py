@@ -3,10 +3,12 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from aiohttp import ClientError
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pybticino.exceptions import ApiError, AuthError
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
 
@@ -53,6 +55,29 @@ async def test_user_step_cannot_connect(hass: HomeAssistant) -> None:
 
     assert result2["type"] is FlowResultType.FORM
     assert result2["errors"] == {"base": "cannot_connect"}
+
+
+@pytest.mark.parametrize("cause", [ApiError(503, "Service unavailable"), TimeoutError(), ClientError("No route")])
+@pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_REAUTH])
+async def test_an_unreachable_login_is_not_a_wrong_password(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, source: str, cause: Exception
+) -> None:
+    """pybticino raises AuthError for outages too, and the password may be right."""
+    context = {"source": source}
+    if source == config_entries.SOURCE_REAUTH:
+        mock_config_entry.add_to_hass(hass)
+        context["entry_id"] = mock_config_entry.entry_id
+    result = await hass.config_entries.flow.async_init(DOMAIN, context=context, data=None)
+    err = AuthError("Authentication failed")
+    err.__cause__ = cause
+
+    with patch("custom_components.bticino_intercom.config_flow.validate_input", side_effect=err):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"password": "test"} | ({"username": "user@example.com"} if source == config_entries.SOURCE_USER else {}),
+        )
+
+    assert result["errors"] == {"base": "cannot_connect"}
 
 
 async def test_user_step_unknown_error(hass: HomeAssistant) -> None:

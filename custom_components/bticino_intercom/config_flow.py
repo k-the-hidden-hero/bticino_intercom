@@ -16,7 +16,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from pybticino import AsyncAccount, AuthHandler
 from pybticino.exceptions import ApiError, AuthError
 
-from .auth import async_clear_tokens
+from .auth import async_clear_tokens, is_credential_rejection
 from .const import (
     DOMAIN,
     HISTORY_DEFAULT_MAX_EVENTS,
@@ -80,6 +80,14 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> AuthHandl
     )
     await auth_handler.get_access_token()
     return auth_handler
+
+
+def _auth_error_key(err: AuthError) -> str:
+    """Tell a wrong password from a login server that could not be reached."""
+    if is_credential_rejection(err):
+        return "invalid_auth"
+    _LOGGER.warning("Could not log in: %s", err)
+    return "cannot_connect"
 
 
 class BticinoOptionsFlowHandler(config_entries.OptionsFlow):
@@ -168,8 +176,8 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
                     },
                 )
-            except AuthError:
-                errors["base"] = "invalid_auth"
+            except AuthError as err:
+                errors["base"] = _auth_error_key(err)
             except ApiError:
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except
@@ -216,8 +224,8 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 account = AsyncAccount(auth_handler)
                 await account.async_update_topology()
 
-            except AuthError:
-                errors["base"] = "invalid_auth"
+            except AuthError as err:
+                errors["base"] = _auth_error_key(err)
             except ApiError as err:
                 _LOGGER.error("API Error during setup: %s", err)
                 errors["base"] = "cannot_connect"
