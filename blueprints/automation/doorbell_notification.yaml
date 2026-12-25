@@ -2,7 +2,8 @@ blueprint:
   name: BTicino Doorbell Notification with Snapshot
   description: >-
     Sends a mobile notification with a snapshot image when someone rings the
-    doorbell. Includes action buttons to open the door or dismiss.
+    doorbell. Includes action buttons to open the door or dismiss. The button
+    opens the door for 5 minutes after the ring, also while you talk.
   domain: automation
   source_url: https://github.com/k-the-hidden-hero/bticino_intercom/blob/main/blueprints/automation/doorbell_notification.yaml
   input:
@@ -14,6 +15,7 @@ blueprint:
           filter:
             - domain: binary_sensor
               integration: bticino_intercom
+              device_class: sound
     door_lock:
       name: Door Lock
       description: The lock entity to open when the user taps "Open Door".
@@ -46,7 +48,7 @@ blueprint:
       description: Message body of the notification.
       default: "Someone is at the door"
 
-mode: single
+mode: parallel
 max_exceeded: silent
 
 trigger:
@@ -54,7 +56,19 @@ trigger:
     entity_id: !input call_sensor
     to: "on"
 
+variables:
+  call_sensor: !input call_sensor
+  camera_entity: !input snapshot_camera
+  door_lock: !input door_lock
+  # One tag per entrance; hashed because iOS allows 64 characters
+  tag: "bticino_doorbell_{{ call_sensor | md5 }}"
+
 action:
+  - alias: "Wait for the photo of this ring, or to hear that it has none"
+    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).stored is defined }}"
+    timeout:
+      seconds: 5
+
   - alias: "Send notification with snapshot and action buttons"
     domain: mobile_app
     type: notify
@@ -63,44 +77,48 @@ action:
     message: !input notification_message
     data:
       image: /api/camera_proxy/{{ camera_entity }}
+      # context.id is different at every ring, so a tap opens this door only
       actions:
-        - action: OPEN_DOOR
+        - action: "OPEN_DOOR_{{ context.id }}"
           title: "Open Door"
-        - action: DISMISS
+        - action: "DISMISS_{{ context.id }}"
           title: "Dismiss"
-      tag: bticino_doorbell
+      tag: "{{ tag }}"
       ttl: 0
       priority: high
 
-  - alias: "Wait for user action or timeout"
+  - alias: "Wait for a tap on Open Door"
     wait_for_trigger:
       - platform: event
         event_type: mobile_app_notification_action
         event_data:
-          action: OPEN_DOOR
-      - platform: event
-        event_type: mobile_app_notification_action
-        event_data:
-          action: DISMISS
-      - platform: state
-        entity_id: !input call_sensor
-        to: "off"
+          action: "OPEN_DOOR_{{ context.id }}"
     timeout:
-      seconds: 30
-    continue_on_timeout: true
+      minutes: 5
+    continue_on_timeout: false
 
-  - alias: "Open the door if requested"
-    if:
-      - condition: template
-        value_template: >-
-          {{ wait.trigger is not none and
-             wait.trigger.platform == 'event' and
-             wait.trigger.event.data.action == 'OPEN_DOOR' }}
-    then:
-      - alias: "Unlock the door"
-        service: lock.unlock
+  - variables:
+      opened: false
+
+  - alias: "Open the door"
+    continue_on_error: true
+    sequence:
+      - service: lock.unlock
         target:
-          entity_id: !input door_lock
+          entity_id: "{{ door_lock }}"
+      # Home Assistant skips an unavailable lock without an error
+      - variables:
+          opened: "{{ has_value(door_lock) }}"
 
-variables:
-  camera_entity: !input snapshot_camera
+  - alias: "Say so if the door did not open"
+    if: "{{ not opened }}"
+    then:
+      - domain: mobile_app
+        type: notify
+        device_id: !input notify_device
+        title: "Door Not Opened"
+        message: "{{ state_attr(door_lock, 'friendly_name') or door_lock }} did not open"
+        data:
+          tag: "{{ tag }}"
+          ttl: 0
+          priority: high

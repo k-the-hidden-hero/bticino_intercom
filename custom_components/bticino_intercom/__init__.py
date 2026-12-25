@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 from contextlib import suppress
+from datetime import datetime, timedelta
 
 import voluptuous as vol
 import websockets  # Import websockets for exception handling
@@ -14,31 +15,33 @@ from homeassistant.config_entries import ConfigEntry  # Needed for type hints
 from homeassistant.const import (
     CONF_PASSWORD,
     CONF_USERNAME,
-    # CONF_CLIENT_ID, # Keep commented out
-    # CONF_CLIENT_SECRET, # Keep commented out
     EVENT_HOMEASSISTANT_START,
     EVENT_HOMEASSISTANT_STOP,
-    STATE_ON,
-)
-from homeassistant.core import (
-    CoreState,  # Re-add CoreState for check
-    HomeAssistant,
-    ServiceCall,
-    callback,
 )
 from homeassistant.core import (
     Event as HAEvent,  # Re-add HAEvent type hint
 )
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    callback,
+)
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
-from pybticino.exceptions import ApiError, AuthError, PyBticinoException
+from pybticino.exceptions import PyBticinoException
 
-from .auth import async_with_auth_retry
+from .auth import async_with_reauth
 from .const import (
     DOMAIN,
     PLATFORMS,
@@ -55,7 +58,6 @@ _LOGGER = logging.getLogger(__name__)
 
 BOOT_RETRY_DELAYS = [5, 10, 30, 30, 30, 60]  # Backoff al boot
 RUNTIME_RETRY_DELAYS = [5, 15, 30, 60, 120]  # Backoff durante vita normale
-MAX_CONSECUTIVE_WS_FAILURES = 5  # Force config entry reload after this many consecutive failures
 WS_STABLE_CONNECTION_SECONDS = 300  # A shorter connection still counts as a failed retry
 RECONNECT_JITTER_RATIO = 0.2  # Avoid reconnecting every client at the same instant
 PUSH_CONNECTION_REFRESH_INTERVAL = 3600  # Move pushes to a new connection with a fresh token every hour
@@ -131,7 +133,7 @@ async def _refresh_push_connection(
     """
     fresh = _create_push_client(auth_handler, coordinator)
     try:
-        await async_with_auth_retry(hass, entry, auth_handler, fresh.connect)
+        await async_with_reauth(hass, entry, fresh.connect)
     except asyncio.CancelledError:
         # Left open, it would keep feeding pushes to an unloaded coordinator
         await fresh.disconnect()
@@ -195,8 +197,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         # Validate credentials by attempting to get a token
         # With restored tokens this will use refresh instead of full auth
-        await async_with_auth_retry(hass, entry, auth_handler, auth_handler.get_access_token)
-    except (ApiError, AuthError) as err:
+        await async_with_reauth(hass, entry, auth_handler.get_access_token)
+    except PyBticinoException as err:
         _LOGGER.error("Client error during authentication: %s", err)
         raise ConfigEntryNotReady from err
 
@@ -217,14 +219,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Prepare event history store (images + metadata on disk).
     history_enabled, retention_days, max_events = get_history_options(entry.options)
-    history_store: EventHistoryStore | None = None
+    history_store = EventHistoryStore(hass, entry.entry_id)
+    await history_store.async_load()
+
+    async def _apply_retention(_now: datetime | None = None) -> None:
+        await history_store.async_apply_retention(retention_days=retention_days, max_events=max_events)
+
+    # Also when the history is off: the photos taken before still have to expire.
+    await _apply_retention()
+    entry.async_on_unload(async_track_time_interval(hass, _apply_retention, timedelta(days=1)))
     if history_enabled:
-        history_store = EventHistoryStore(hass, entry.entry_id)
-        await history_store.async_load()
-        await history_store.async_apply_retention(
-            retention_days=retention_days,
-            max_events=max_events,
-        )
         coordinator.history = history_store
 
     # Store everything in hass.data
@@ -233,7 +237,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         WEBSOCKET_CLIENT_KEY: websocket_client,
         SIGNALING_CLIENT_KEY: signaling_client,
         ACCOUNT_KEY: account,
-        HISTORY_KEY: history_store,
+        HISTORY_KEY: coordinator.history,
     }
 
     # Register the HTTP view once per HA instance.
@@ -245,17 +249,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async_register_websocket_api(hass)
 
     # Fetch initial data using the coordinator's standard method
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except config_entries.ConfigEntryNotReady:
-        # Let the coordinator raise ConfigEntryNotReady if fetch fails
-        raise
-    except (ApiError, PyBticinoException, AuthError) as err:
-        # Catch specific library errors during first refresh if needed,
-        # but UpdateFailed raised by _async_update_data should trigger ConfigEntryNotReady
-        _LOGGER.error("Error during first coordinator refresh: %s", err)
-        # AuthError is already handled above and raises ConfigEntryAuthFailed
-        raise ConfigEntryNotReady(f"Failed to fetch initial data: {err}") from err
+    await coordinator.async_config_entry_first_refresh()
 
     # Forward the setup to platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -264,7 +258,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     # Register debug service when integration logger is at DEBUG level.
-    # Protected by HA authentication — requires a valid access token.
+    # For administrators only: a test ring starts the same automations as a
+    # real one, the one that opens the door included, and it downloads the
+    # pictures from any address it is given.
     if _LOGGER.isEnabledFor(logging.DEBUG):
         import time as _time
 
@@ -294,11 +290,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 record_history=call.data["record_history"],
             )
 
-        hass.services.async_register(
+        async_register_admin_service(
+            hass,
             DOMAIN,
             "inject_test_event",
             _inject_test_event,
-            schema=vol.Schema(
+            vol.Schema(
                 {
                     vol.Optional("camera"): cv.entity_id,
                     vol.Optional("device_id"): cv.string,
@@ -313,50 +310,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # --- Register reject_call service ---
     async def _async_reject_call(call: ServiceCall) -> None:
-        """Reject the active incoming call."""
-        entry_id = call.data.get("entry_id")
-        if not entry_id:
-            entry_id = next(iter(hass.data.get(DOMAIN, {})), None)
-        if not entry_id or entry_id not in hass.data.get(DOMAIN, {}):
-            _LOGGER.warning("reject_call: no valid entry_id found")
-            return
-        entry_data = hass.data[DOMAIN][entry_id]
-        coord = entry_data[COORDINATOR_KEY]
-        sig = entry_data[SIGNALING_CLIENT_KEY]
-
-        active_call = coord.active_call or {}
-        if active_call:
-            module_id = active_call.get("module_id") or coord._resolve_calling_module()
-            if module_id is None:
-                return
-            ring_session_id = active_call.get("session_id")
+        """Reject the ring the caller names, or else the latest one."""
+        entries = hass.data.get(DOMAIN, {})
+        if entry_id := call.data.get("entry_id"):
+            if entry_id not in entries:
+                raise ServiceValidationError(f"No BTicino intercom is set up as {entry_id}")
+            entries = {entry_id: entries[entry_id]}
+        for data in entries.values():
+            coord, sig = data[COORDINATOR_KEY], data[SIGNALING_CLIENT_KEY]
+            if ringing := coord.ringing_call(call.data.get("session_id")):
+                break
         else:
-            # A ring with no RTC offer: the call sensor that is on names the
-            # unit, which the push itself does not when there are several.
-            registry = er.async_get(hass)
-            for module_id in coord.data.get("modules", {}):
-                sensor_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{entry_id}_call_{module_id}")
-                sensor = hass.states.get(sensor_id) if sensor_id else None
-                if sensor is not None and sensor.state == STATE_ON:
-                    break
-            else:
-                _LOGGER.debug("reject_call: no active call to reject")
-                return
-            ring_session_id = (sensor.attributes.get("ringing") or {}).get("session_id")
-        session_id = active_call.get("session_id")
-        if session_id:
+            _LOGGER.debug("reject_call: nobody is ringing")
+            return
+        if ringing.get("session_id") and ringing.get("sdp"):
             # Name the call's own session: without an id the signaling client
             # falls back to its most recent one, which may be a live view.
             try:
-                await sig.send_terminate(session_id=session_id)
-            except Exception:
-                _LOGGER.exception("reject_call: failed to send terminate")
-                return
+                await sig.ensure_ready()
+                if not coord.is_waiting(ringing["session_id"]):
+                    return  # Answered or over meanwhile: this would hang up on somebody.
+                await sig.send_terminate(session_id=ringing["session_id"])
+            except (PyBticinoException, OSError, TimeoutError) as err:
+                raise HomeAssistantError(f"The call could not be rejected: {err}") from err
         else:
-            _LOGGER.debug("reject_call: the call has no signaling session, nothing to terminate")
-        coord._mark_session_closed(ring_session_id)
-        coord._fire_call_event("end", module_id, reason="rejected", session_id=ring_session_id)
-        coord._active_call = None
+            _LOGGER.debug("reject_call: the bridge sent no offer to terminate, only Home Assistant stops ringing")
+        coord.reject_call(ringing)
 
     hass.services.async_register(DOMAIN, "reject_call", _async_reject_call)
 
@@ -392,7 +371,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     # Attempt to connect (includes subscription and starting listener)
                     _LOGGER.info("Attempting WebSocket connect... (calling websocket_client.connect)")
                     message_time_at_connect = coordinator.last_ws_message_time
-                    await async_with_auth_retry(hass, entry, auth_handler, push_client.connect)
+                    await async_with_reauth(hass, entry, push_client.connect)
                     _LOGGER.info("WebSocket connect call completed without raising immediate exception.")
                     connection_started_at = asyncio.get_running_loop().time()
                     is_boot = False
@@ -478,16 +457,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             received_message,
                         )
 
-                    # After too many consecutive failures, force a full
-                    # config entry reload to reset all state cleanly.
-                    if not is_boot and attempt >= MAX_CONSECUTIVE_WS_FAILURES:
-                        _LOGGER.error(
-                            "WebSocket failed %d consecutive times, forcing config entry reload.",
-                            attempt,
-                        )
-                        hass.config_entries.async_schedule_reload(entry.entry_id)
-                        break
-
                     # Reconnect jitter spreads clients over time; it guards
                     # nothing and needs no cryptographic strength.
                     jitter = random.uniform(0, base_delay * RECONNECT_JITTER_RATIO)  # nosec B311
@@ -545,7 +514,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data[WEBSOCKET_TASK_KEY] = connection_task
 
     # Schedule the WebSocket start — always deferred to avoid running during setup
-    if hass.state == CoreState.running:
+    # is_running is true from the start event on, which is why it is the one to
+    # ask: whoever waits for that event after it was fired waits for ever.
+    if hass.is_running:
         _LOGGER.debug("Home Assistant already running, scheduling WebSocket manager via call_later.")
         deferred_ws_task = hass.async_create_task(
             _deferred_start_websocket(hass, entry, _async_start_websocket_manager),
@@ -621,13 +592,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 await websocket_task
             _LOGGER.debug("WebSocket manager task cancelled.")
 
-        # Clean up websocket client (disconnect is handled by task cancellation finally)
-        entry_data.pop(WEBSOCKET_CLIENT_KEY, None)
-
-        # Clean up signaling client
-        signaling = entry_data.pop(SIGNALING_CLIENT_KEY, None)
-        if signaling and signaling.is_connected:
-            await signaling.disconnect()
+        # The manager closed the connection it was using. If it was stopped in
+        # the middle of its hourly change, the new one is still open.
+        if push_client := entry_data.pop(WEBSOCKET_CLIENT_KEY, None):
+            await push_client.disconnect()
 
         entry_data.pop(ACCOUNT_KEY, None)
 
@@ -646,12 +614,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
+    # The signaling connection goes last: the cameras just used it to hand
+    # their open sessions back to the device.
+    if entry_data and (signaling := entry_data.pop(SIGNALING_CLIENT_KEY, None)):
+        await signaling.disconnect()
+
     # Clean up hass.data[DOMAIN][entry.entry_id] only if unload succeeded
     if unload_ok and DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:
-        removed = hass.data[DOMAIN].pop(entry.entry_id)
-        history_store: EventHistoryStore | None = removed.get(HISTORY_KEY)
-        if history_store is not None:
-            await history_store.async_unload()
+        hass.data[DOMAIN].pop(entry.entry_id)
         _LOGGER.debug("Removed entry data for %s from hass.data", entry.entry_id)
         # If this was the last entry, remove the domain key
         if not hass.data[DOMAIN]:

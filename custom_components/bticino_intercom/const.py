@@ -27,8 +27,6 @@ DEFAULT_DND_DURATION_MINUTES = 60
 # Default values
 DEFAULT_NAME = "BTicino Classe 100X/300X"
 
-# Data keys are managed internally or via coordinator
-
 # Events / Push Types
 EVENT_TYPE_INCOMING_CALL = "incoming_call"
 EVENT_TYPE_ANSWERED_ELSEWHERE = "answered_elsewhere"
@@ -40,18 +38,6 @@ EVENT_TYPE_ACCEPTED_CALL = "accepted_call"
 SUBTYPE_DOORLOCK = "bndl_doorlock"
 SUBTYPE_STAIRCASE_LIGHT = "bnsl_staircase_light"
 SUBTYPE_EXTERNAL_UNIT = "bneu_external_unit"
-# Add other known subtypes here if needed
-
-# Mapping from subtype to Home Assistant platform/domain
-SUBTYPE_TO_PLATFORM = {
-    SUBTYPE_DOORLOCK: Platform.LOCK,
-    SUBTYPE_STAIRCASE_LIGHT: Platform.LIGHT,
-    SUBTYPE_EXTERNAL_UNIT: Platform.BINARY_SENSOR,  # Assuming external unit acts as a doorbell sensor
-}
-
-
-# Push types from websocket
-PUSH_TYPE_RTC = "rtc"  # Base type for RTC events
 
 # Dispatcher signal
 SIGNAL_CALL_RECEIVED = f"{DOMAIN}_call_received"
@@ -72,24 +58,15 @@ DATA_LAST_EVENT = "last_event"
 # Coordinator update interval (in minutes)
 UPDATE_INTERVAL = 5
 
-# Light specific constants
-LIGHT_AUTO_OFF_DELAY = 10  # seconds
-
 # Lock specific constants
 LOCK_RELOCK_DELAY = 5  # seconds
 
 # Call sensor specific constants
-CALL_SENSOR_TIMEOUT = 30
+CALL_SENSOR_TIMEOUT = 30  # seconds: how long the device rings
 
 # Camera specific constants
-IMAGE_CACHE_SECONDS = 300  # 5 minutes
 
 # --- Call session tracking ---
-# If no "call" retransmissions arrive within this many seconds, the session
-# is closed (fallback for when rescind/terminate never arrives).
-CALL_RETRANSMIT_WINDOW = 15
-# Absolute cap on session duration, last safety net.
-CALL_SESSION_MAX_DURATION = 180
 # Window during which a session_id is remembered as "recently closed",
 # so duplicate terminate/rescind RTC events (Netatmo push retransmits
 # to multiple receivers) don't trigger redundant API refreshes. Fixes #56.

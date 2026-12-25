@@ -4,6 +4,8 @@ import pytest
 
 from custom_components.bticino_intercom.camera import BticinoWebRTCCamera
 
+from .conftest import session_handler, set_call
+
 SESSION = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
 DEVICE_VIDEO = (
     "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:video0\r\na=setup:actpass\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\n"
@@ -89,17 +91,19 @@ async def incoming_camera(hass, mock_setup_entry):
     from .test_webrtc_camera import _get_webrtc_camera
 
     camera = _get_webrtc_camera(hass, mock_setup_entry)
-    camera.coordinator._active_call = {
-        "session_id": "ring-1",
-        "tag_id": "tag-1",
-        "correlation_id": "1234",
-        "module_id": camera._module_id,
-        "device_id": camera.coordinator.main_device_id,
-        "sdp": DEVICE_OFFER,
-    }
+    set_call(
+        camera.coordinator,
+        {
+            "session_id": "ring-1",
+            "tag_id": "tag-1",
+            "correlation_id": "1234",
+            "module_id": camera._module_id,
+            "device_id": camera.coordinator.main_device_id,
+            "sdp": DEVICE_OFFER,
+        },
+    )
     signaling = camera._signaling
     signaling.ensure_connected = AsyncMock()
-    signaling.resubscribe = AsyncMock()
     signaling.send_answer = AsyncMock(return_value={})
     signaling.send_player = AsyncMock(return_value={})
     camera.coordinator.incoming_call_event("ring-1").set()
@@ -107,7 +111,8 @@ async def incoming_camera(hass, mock_setup_entry):
     signaling.send_candidate = AsyncMock()
     signaling.send_terminate = AsyncMock()
     yield camera, signaling
-    camera.close_webrtc_session(camera._ha_session_id)
+    if camera._viewer:
+        camera.close_webrtc_session(camera._viewer.session_id)
     await hass.async_block_till_done()
 
 
@@ -157,15 +162,17 @@ async def test_buffered_and_live_ice_use_the_bundle_transport_on_both_peers(inco
     assert all(c.kwargs["session_id"] == "ring-1" for c in signaling.send_candidate.call_args_list)
     await camera.async_on_webrtc_candidate("ha-1", RTCIceCandidateInit(candidate="candidate:later", sdp_m_line_index=0))
     assert signaling.send_candidate.call_args.kwargs["sdp_m_line_index"] == 0
-    await signaling._on_candidate("ring-1", {"candidate": "candidate:device-video", "sdp_m_line_index": 0})
-    await signaling._on_candidate("ring-1", {"candidate": "candidate:device-audio", "sdpMLineIndex": 1})
+    await session_handler(signaling.send_answer).on_candidate(
+        "ring-1", {"candidate": "candidate:device-video", "sdp_m_line_index": 0}
+    )
+    await session_handler(signaling.send_answer).on_candidate(
+        "ring-1", {"candidate": "candidate:device-audio", "sdpMLineIndex": 1}
+    )
     remote = [m.candidate for m in messages if isinstance(m, WebRTCCandidate)]
     assert [(c.candidate, c.sdp_m_line_index) for c in remote] == [
         ("candidate:device-video", 0),
         ("candidate:device-audio", 0),
     ]
-    await signaling._on_candidate("other-session", {"candidate": "ignored", "sdp_m_line_index": 0})
-    assert len([m for m in messages if isinstance(m, WebRTCCandidate)]) == 2
 
 
 async def test_audio_only_answer_keeps_ice_on_the_omitted_videos_shared_transport(incoming_camera):
@@ -177,15 +184,21 @@ async def test_audio_only_answer_keeps_ice_on_the_omitted_videos_shared_transpor
     await camera.async_handle_async_webrtc_offer(
         SESSION + "a=group:BUNDLE 0\r\n" + BROWSER_AUDIO, "ha-1", messages.append
     )
-    await signaling._on_candidate("ring-1", {"candidate": "shared-transport", "sdp_m_line_index": 0})
+    await session_handler(signaling.send_answer).on_candidate(
+        "ring-1", {"candidate": "shared-transport", "sdp_m_line_index": 0}
+    )
     assert isinstance(messages[-1], WebRTCCandidate)
     assert messages[-1].candidate.sdp_m_line_index == 0
     await camera.async_on_webrtc_candidate("ha-1", RTCIceCandidateInit(candidate="ignored-section", sdp_m_line_index=1))
     signaling.send_candidate.assert_not_awaited()
-    await signaling._on_candidate("ring-1", {"candidate": "remote-audio", "sdp_m_line_index": 1})
+    await session_handler(signaling.send_answer).on_candidate(
+        "ring-1", {"candidate": "remote-audio", "sdp_m_line_index": 1}
+    )
     assert messages[-1].candidate.sdp_m_line_index == 0
     count = len(messages)
-    await signaling._on_candidate("ring-1", {"candidate": "unknown-section", "sdp_m_line_index": 2})
+    await session_handler(signaling.send_answer).on_candidate(
+        "ring-1", {"candidate": "unknown-section", "sdp_m_line_index": 2}
+    )
     assert len(messages) == count
 
 
@@ -194,12 +207,12 @@ async def test_a_later_outgoing_call_does_not_reuse_incoming_ice_mapping(incomin
 
     camera, signaling = incoming_camera
     await camera.async_handle_async_webrtc_offer(BROWSER_OFFER, "ha-1", [].append)
-    assert camera._incoming_candidate_mlines == {0: 0, 1: 0}
+    assert camera._viewer.candidate_mlines == {0: 0, 1: 0}
     camera.close_webrtc_session("ha-1")
-    assert camera._incoming_candidate_mlines is None
+    assert camera._viewer is None
     await hass.async_block_till_done()
     await camera.async_handle_async_webrtc_offer(BROWSER_OFFER, "ha-2", [].append)
-    await signaling._on_answer("outgoing-1", BROWSER_OFFER.replace("actpass", "active"))
+    await session_handler(signaling.send_offer).on_answer("outgoing-1", BROWSER_OFFER.replace("actpass", "active"))
     await camera.async_on_webrtc_candidate("ha-2", RTCIceCandidateInit(candidate="new-video", sdp_m_line_index=1))
     assert signaling.send_candidate.call_args.kwargs == {
         "candidate": "new-video",

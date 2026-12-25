@@ -9,11 +9,28 @@
           "password": "Parolă"
         }
       },
+      "reauth_confirm": {
+        "title": "Reautentificare BTicino",
+        "description": "Datele de autentificare pentru {username} au expirat. Introduceți parola.",
+        "data": {
+          "password": "Parolă"
+        }
+      },
       "select_home": {
         "title": "Selectați casa BTicino",
         "description": "Au fost găsite mai multe case pentru contul dvs. Vă rugăm să selectați casa pe care doriți să o adăugați.",
         "data": {
           "home_id": "Casă"
+        }
+      },
+      "init_options": {
+        "title": "Opțiuni BTicino",
+        "description": "Le puteți modifica mai târziu din opțiunile integrării.",
+        "data": {
+          "light_as_lock": "Utilizați releul de iluminat ca încuietoare (configurație alternativă)",
+          "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
+          "history_retention_days": "Numărul de zile de păstrare a apelurilor",
+          "history_max_events": "Numărul maxim de apeluri salvate"
         }
       }
     },
@@ -24,44 +41,42 @@
     },
     "abort": {
       "already_configured": "Contul este deja configurat.",
-      "no_homes_found": "Nu au fost găsite case pentru acest cont BTicino."
+      "no_homes_found": "Nu au fost găsite case pentru acest cont BTicino.",
+      "reauth_successful": "Reautentificarea a reușit"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Opțiuni iluminare BTicino",
-        "description": "Configurați comportamentul iluminării BTicino",
+        "title": "Opțiuni BTicino",
+        "description": "Configurați comportamentul integrării BTicino",
         "data": {
-          "light_as_lock": "Utilizați releul de iluminat ca încuietoare (configurație alternativă)"
+          "light_as_lock": "Utilizați releul de iluminat ca încuietoare (configurație alternativă)",
+          "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
+          "history_retention_days": "Numărul de zile de păstrare a apelurilor",
+          "history_max_events": "Numărul maxim de apeluri salvate"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Nu se poate conecta, vă rugăm să încercați din nou mai târziu."
-    },
-    "error": {
-      "cannot_connect": "Nu se poate conecta, vă rugăm să încercați din nou mai târziu."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Ușă exterioară"
-      },
-      "internal_door": {
-        "name": "Ușă interioară"
+    "select": {
+      "do_not_disturb": {
+        "name": "Nu deranja",
+        "state": {
+          "ringtone_on": "Sonerie pornită",
+          "temporarily_muted": "Silențios temporar",
+          "always_muted": "Întotdeauna silențios"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "Interfonul nu a indicat la ce bridge este conectat {name}, așa că nu se poate trimite comanda."
     },
-    "binary_sensor": {
-      "call": {
-        "name": "Apel"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Ultimul eveniment"
-      }
+    "command_failed": {
+      "message": "{name}: interfonul nu a executat comanda. {error}"
     }
   }
 }

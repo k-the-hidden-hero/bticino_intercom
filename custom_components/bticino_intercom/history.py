@@ -29,6 +29,9 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     DOMAIN,
+    EVENT_TYPE_ACCEPTED_CALL,
+    EVENT_TYPE_ANSWERED_ELSEWHERE,
+    EVENT_TYPE_MISSED_CALL,
     HISTORY_DEFAULT_MAX_EVENTS,
     HISTORY_DEFAULT_RETENTION_DAYS,
     HISTORY_MAX_MAX_EVENTS,
@@ -42,6 +45,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 IMAGE_KINDS: tuple[str, ...] = ("snapshot", "vignette")
+PLACEHOLDER_SUFFIX = "_snapshot.png"  # A downloaded picture is always a .jpg
 _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 
@@ -53,6 +57,31 @@ def _now_ts() -> int:
 def _clamp(value: int, low: int, high: int) -> int:
     """Clamp ``value`` into ``[low, high]``."""
     return max(low, min(high, value))
+
+
+def is_photo(file: str | None) -> bool:
+    """Tell a downloaded picture from the SOUND ONLY placeholder, or from none."""
+    return bool(file) and not file.endswith(PLACEHOLDER_SUFFIX)
+
+
+def draw_placeholder(name: str, text: str = "SOUND ONLY") -> bytes:
+    """Draw the SEELE-style picture of a unit without one."""
+    import io
+
+    # Pillow is bundled with Home Assistant (used internally for image processing)
+    from PIL import Image, ImageDraw, ImageFont
+
+    width, height = 640, 480
+    img = Image.new("RGB", (width, height), color=(0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font_name = ImageFont.load_default(size=42)
+    font_text = ImageFont.load_default(size=28)
+    draw.text((width / 2, height / 2 - 40), name.upper(), fill=(255, 255, 255), font=font_name, anchor="mm")
+    draw.text((width / 2, height / 2 + 20), text, fill=(180, 0, 0), font=font_text, anchor="mm")
+    draw.rectangle([15, 15, width - 15, height - 15], outline=(60, 60, 60), width=2)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 class EventHistoryStore:
@@ -89,10 +118,6 @@ class EventHistoryStore:
         self._loaded = True
         _LOGGER.debug("Loaded %d historical events for entry %s", len(self._events), self.entry_id)
 
-    async def async_unload(self) -> None:
-        """Flush pending writes (no-op beyond the Store's own semantics)."""
-        # Store.async_save() is already awaited on each mutation; nothing to do.
-
     # ---------------------------------------------------------------------
     # Queries
     # ---------------------------------------------------------------------
@@ -117,6 +142,10 @@ class EventHistoryStore:
             if event.get("event_id") == event_id:
                 return dict(event)
         return None
+
+    def has_photo(self, event_id: str) -> bool:
+        """Whether the visitor's own photo is stored, and not a placeholder."""
+        return is_photo((self.get_event(event_id) or {}).get("snapshot_file"))
 
     def resolve_image_path(self, event_id: str, image_kind: str) -> Path | None:
         """Return the absolute path of the stored image, or None."""
@@ -162,42 +191,48 @@ class EventHistoryStore:
         """Record an incoming call and download its images (if provided).
 
         If an event with the same ``event_id`` already exists, it is updated
-        in place (new URLs replace missing ones) rather than duplicated.
+        in place (new URLs replace missing ones) rather than duplicated. A
+        photo that comes late takes the place of the SOUND ONLY placeholder.
         """
-        async with self._lock:
-            record = next((e for e in self._events if e.get("event_id") == event_id), None)
-            created = record is None
-            if record is None:
-                record = {
-                    "event_id": event_id,
-                    "module_id": module_id,
-                    "module_name": module_name,
-                    "event_type": "incoming_call",
-                    "timestamp": event_timestamp or _now_ts(),
-                    "ended_at": None,
-                    "answered": None,
-                    "snapshot_file": None,
-                    "vignette_file": None,
-                }
-                # Keep the list newest-first by timestamp, not by arrival:
-                # a call backfilled from polling can be older than one that
-                # arrived by push after it, and the cameras read index 0.
-                index = next(
-                    (i for i, e in enumerate(self._events) if (e.get("timestamp") or 0) <= record["timestamp"]),
-                    len(self._events),
-                )
-                self._events.insert(index, record)
-            else:
-                if module_name and not record.get("module_name"):
-                    record["module_name"] = module_name
+        # Before the lock, which another call's download can hold for a while:
+        # until then the cameras would show the visitor before.
+        record = next((e for e in self._events if e.get("event_id") == event_id), None)
+        created = record is None
+        if record is None:
+            record = {
+                "event_id": event_id,
+                "module_id": module_id,
+                "module_name": module_name,
+                "event_type": "incoming_call",
+                "timestamp": event_timestamp or _now_ts(),
+                "ended_at": None,
+                "answered": None,
+                "snapshot_file": None,
+                "vignette_file": None,
+            }
+            # Keep the list newest-first by timestamp, not by arrival:
+            # a call backfilled from polling can be older than one that
+            # arrived by push after it, and the cameras read index 0.
+            index = next(
+                (i for i, e in enumerate(self._events) if (e.get("timestamp") or 0) <= record["timestamp"]),
+                len(self._events),
+            )
+            self._events.insert(index, record)
+        else:
+            if module_name and not record.get("module_name"):
+                record["module_name"] = module_name
 
+        async with self._lock:
             urls = {"snapshot": snapshot_url, "vignette": vignette_url}
             for kind, url in urls.items():
-                if not url or record.get(f"{kind}_file"):
+                previous = record.get(f"{kind}_file")
+                if not url or is_photo(previous):
                     continue
                 stored = await self._download_image(module_id, event_id, kind, url)
                 if stored:
                     record[f"{kind}_file"] = stored
+                    if previous:
+                        await self.hass.async_add_executor_job(self._unlink_many, [self._root / previous])
 
             # Note: SOUND ONLY placeholder generation is deferred to
             # async_close_call. The RTC offer handler records the call before
@@ -223,15 +258,21 @@ class EventHistoryStore:
         event_type: str,
         ended_at: int | None = None,
     ) -> None:
-        """Mark an existing event as closed (terminated / answered_elsewhere)."""
+        """Record how a call went, and when.
+
+        A call somebody answered stays answered when it ends. Only a missed
+        call says otherwise: somebody took the video, which silences the other
+        clients, and never talked (#72).
+        """
         async with self._lock:
             record = next((e for e in self._events if e.get("event_id") == event_id), None)
             if record is None:
                 _LOGGER.debug("async_close_call: no record for event_id=%s", event_id)
                 return
-            record["event_type"] = event_type
             record["ended_at"] = ended_at or _now_ts()
-            record["answered"] = event_type == "answered_elsewhere"
+            if not record.get("answered") or event_type == EVENT_TYPE_MISSED_CALL:
+                record["event_type"] = event_type
+                record["answered"] = event_type in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE)
 
             # Voice-only calls (or any call where the snapshot push never
             # arrived) get a SOUND ONLY placeholder at close time. We defer
@@ -360,31 +401,16 @@ class EventHistoryStore:
         event_id: str,
         module_name: str,
     ) -> str | None:
-        """Generate a SEELE-style 'SOUND ONLY' placeholder and write it to disk."""
+        """Write a placeholder to disk, and return its path relative to ``_root``."""
         safe_event = event_id.replace("/", "_").replace("\\", "_")
         safe_module = module_id.replace("/", "_").replace("\\", "_").replace(":", "_")
-        rel = f"{safe_module}/{safe_event}_snapshot.png"
+        rel = f"{safe_module}/{safe_event}{PLACEHOLDER_SUFFIX}"
         target = self._root / rel
 
         def _generate_and_write() -> None:
-            import io
-
-            # Pillow is bundled with Home Assistant (used internally for image processing)
-            from PIL import Image, ImageDraw, ImageFont
-
-            width, height = 640, 480
-            img = Image.new("RGB", (width, height), color=(0, 0, 0))
-            draw = ImageDraw.Draw(img)
-            font_name = ImageFont.load_default(size=42)
-            font_sound = ImageFont.load_default(size=28)
-            name_upper = module_name.upper()
-            draw.text((width / 2, height / 2 - 40), name_upper, fill=(255, 255, 255), font=font_name, anchor="mm")
-            draw.text((width / 2, height / 2 + 20), "SOUND ONLY", fill=(180, 0, 0), font=font_sound, anchor="mm")
-            draw.rectangle([15, 15, width - 15, height - 15], outline=(60, 60, 60), width=2)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
+            picture = draw_placeholder(module_name)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(buf.getvalue())
+            target.write_bytes(picture)
 
         try:
             await self.hass.async_add_executor_job(_generate_and_write)

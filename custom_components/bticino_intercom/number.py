@@ -1,26 +1,26 @@
-"""Number platform for BTicino Intercom."""
-
-from __future__ import annotations
+"""Number platform for BTicino Intercom: how long the BNC3's timed modes last."""
 
 import logging
-from typing import Any
+from typing import ClassVar
 
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DEFAULT_DND_DURATION_MINUTES, DND_DURATION_STORE, DOMAIN
+from .coordinator import BticinoIntercomCoordinator
+from .entity import BticinoConfigEntity
+from .switch import (
+    DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES,
+    PROFESSIONAL_STUDIO_DURATION_STORE,
+    add_professional_studio_entities,
+)
+from .utils import get_bnc3_ids
 
 _LOGGER = logging.getLogger(__name__)
-
-DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES = 60
-MIN_DURATION_MINUTES = 1
-MAX_DURATION_MINUTES = 1440
-STEP_DURATION_MINUTES = 1
 
 
 async def async_setup_entry(
@@ -29,151 +29,79 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up BTicino Intercom number entities from a config entry."""
-
     data = hass.data[DOMAIN][entry.entry_id]
-    coordinator = data["coordinator"]
+    coordinator: BticinoIntercomCoordinator = data["coordinator"]
+    dnd_durations = data.setdefault(DND_DURATION_STORE, {})
+    studio_durations = data.setdefault(PROFESSIONAL_STUDIO_DURATION_STORE, {})
 
-    professional_studio_duration_minutes = data.setdefault(
-        "professional_studio_duration_minutes",
-        {},
+    async_add_entities(
+        BticinoDndDurationNumber(coordinator, module_id, dnd_durations)
+        for module_id in get_bnc3_ids(coordinator.data["modules"])
     )
-    dnd_duration_minutes = data.setdefault(DND_DURATION_STORE, {})
-
-    entities: list[NumberEntity] = []
-
-    for home in coordinator.account.homes.values():
-        for module in home.modules:
-            if module.type != "BNC3":
-                continue
-
-            # How long the select's "temporarily muted" lasts (#71).
-            entities.append(
-                BticinoDurationNumber(
-                    coordinator=coordinator,
-                    home_id=home.id,
-                    module_id=module.id,
-                    module_type=module.type,
-                    label=f"{module.name} Do Not Disturb Duration",
-                    unique_suffix="dnd_duration",
-                    duration_store=dnd_duration_minutes,
-                    default_minutes=DEFAULT_DND_DURATION_MINUTES,
-                )
-            )
-
-            professional_studio = await coordinator.account.async_get_professional_studio_config(
-                home_id=home.id,
-                module_id=module.id,
-            )
-
-            if isinstance(professional_studio, dict) and professional_studio.get("ps_enabled") is True:
-                key = f"{home.id}_{module.id}"
-
-                professional_studio_duration_minutes.setdefault(
-                    key,
-                    DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES,
-                )
-
-                entities.append(
-                    BticinoDurationNumber(
-                        coordinator=coordinator,
-                        home_id=home.id,
-                        module_id=module.id,
-                        module_type=module.type,
-                        label=f"{module.name} Professional Studio Duration",
-                        unique_suffix="professional_studio_duration",
-                        duration_store=professional_studio_duration_minutes,
-                        default_minutes=DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES,
-                    )
-                )
-
-    async_add_entities(entities)
+    add_professional_studio_entities(
+        coordinator,
+        async_add_entities,
+        lambda module_id: BticinoStudioDurationNumber(coordinator, module_id, studio_durations),
+    )
 
 
-class BticinoDurationNumber(NumberEntity, RestoreEntity):
-    """Duration in minutes of a BNC3 timed mode (Professional Studio, temporary mute)."""
+class BticinoDurationNumber(BticinoConfigEntity, RestoreEntity, NumberEntity):
+    """Duration in minutes of a BNC3 timed mode, kept in Home Assistant only."""
 
     _attr_icon = "mdi:timer-outline"
     _attr_mode = NumberMode.BOX
-    _attr_native_min_value = MIN_DURATION_MINUTES
-    _attr_native_max_value = MAX_DURATION_MINUTES
-    _attr_native_step = STEP_DURATION_MINUTES
+    _attr_native_min_value = 1
+    _attr_native_max_value = 1440
+    _attr_native_step = 1
     _attr_native_unit_of_measurement = UnitOfTime.MINUTES
-    _attr_should_poll = False
+    _label: ClassVar[str]
+    _unique_suffix: ClassVar[str]
+    _default_minutes: ClassVar[int]
 
-    def __init__(
-        self,
-        coordinator: Any,
-        home_id: str,
-        module_id: str,
-        module_type: str,
-        label: str,
-        unique_suffix: str,
-        duration_store: dict[str, int],
-        default_minutes: int,
-    ) -> None:
+    def __init__(self, coordinator: BticinoIntercomCoordinator, module_id: str, durations: dict[str, int]) -> None:
         """Initialize the number entity."""
-
-        self.coordinator = coordinator
-        self.account = coordinator.account
-
-        self.home_id = home_id
-        self.module_id = module_id
-        self.module_type = module_type
-        self.duration_store = duration_store
-        self.duration_key = f"{home_id}_{module_id}"
-        self._default_minutes = default_minutes
-
-        self._attr_name = label
-        self._attr_unique_id = f"{home_id}_{module_id}_{unique_suffix}"
-
-        self._attr_native_value = self.duration_store.get(self.duration_key, default_minutes)
+        super().__init__(coordinator, module_id)
+        self._durations = durations
+        self._attr_name = f"{self._module.get('name')} {self._label}"
+        self._attr_unique_id = f"{coordinator.home_id}_{module_id}_{self._unique_suffix}"
 
     @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information for this entity."""
-        return DeviceInfo(identifiers={(DOMAIN, self.coordinator.main_device_id)})
+    def available(self) -> bool:
+        """Return True: no cloud is involved, and Home Assistant restores only a state it can read."""
+        return True
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return extra state attributes."""
-        return {
-            "home_id": self.home_id,
-            "module_id": self.module_id,
-            "module_type": self.module_type,
-        }
+    def native_value(self) -> int:
+        """Return the minutes the timed mode will last."""
+        return self._durations.get(self._module_id, self._default_minutes)
 
     async def async_added_to_hass(self) -> None:
-        """Restore previous duration value."""
-
-        restored_state = await self.async_get_last_state()
-
-        if restored_state is None:
-            self._set_duration_value(self.duration_store.get(self.duration_key, self._default_minutes))
+        """Restore the duration set before the restart."""
+        await super().async_added_to_hass()
+        if (restored := await self.async_get_last_state()) is None:
             return
-
         try:
-            restored_value = int(float(restored_state.state))
-        except (TypeError, ValueError):
-            _LOGGER.warning("Could not restore %s from %s", self.entity_id, restored_state.state)
-            restored_value = self._default_minutes
-
-        self._set_duration_value(restored_value)
+            self._durations[self._module_id] = int(float(restored.state))
+        except ValueError:
+            _LOGGER.warning("Could not restore %s from %s", self.entity_id, restored.state)
 
     async def async_set_native_value(self, value: float) -> None:
         """Set the duration."""
+        self._durations[self._module_id] = int(value)
+        self.coordinator.async_update_listeners()
 
-        self._set_duration_value(value)
-        self.async_write_ha_state()
 
-    def _set_duration_value(self, value: float | int) -> None:
-        """Store duration value."""
+class BticinoDndDurationNumber(BticinoDurationNumber):
+    """How long the select's "temporarily muted" lasts (#71)."""
 
-        try:
-            duration = int(value)
-        except (TypeError, ValueError):
-            duration = self._default_minutes
+    _label = "Do Not Disturb Duration"
+    _unique_suffix = "dnd_duration"
+    _default_minutes = DEFAULT_DND_DURATION_MINUTES
 
-        duration = max(MIN_DURATION_MINUTES, min(MAX_DURATION_MINUTES, duration))
 
-        self.duration_store[self.duration_key] = duration
-        self._attr_native_value = duration
+class BticinoStudioDurationNumber(BticinoDurationNumber):
+    """How long professional studio mode lasts."""
+
+    _label = "Professional Studio Duration"
+    _unique_suffix = "professional_studio_duration"
+    _default_minutes = DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES

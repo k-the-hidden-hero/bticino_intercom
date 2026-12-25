@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,8 +13,6 @@ from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import async_capture_events
 
 from custom_components.bticino_intercom.const import (
-    CALL_RETRANSMIT_WINDOW,
-    CALL_SESSION_MAX_DURATION,
     DATA_LAST_EVENT,
     EVENT_CALL,
     EVENT_TYPE_ACCEPTED_CALL,
@@ -38,6 +35,7 @@ from .conftest import (
     EXTERNAL_UNIT_ID,
     HOME_ID,
     SESSION_ID,
+    set_call,
 )
 
 # =============================================================================
@@ -58,7 +56,6 @@ class TestRtcOffer:
         assert coordinator.active_call["module_id"] == EXTERNAL_UNIT_ID
         assert coordinator.active_call["device_id"] == BRIDGE_MAC
         assert coordinator.active_call["sdp"] is not None
-        assert len(coordinator.active_call["modules"]) == 2
 
     async def test_offer_sets_signaling_session(
         self, coordinator: BticinoIntercomCoordinator, ws_rtc_offer: dict
@@ -303,6 +300,7 @@ class TestStatusIncomingCall:
     ) -> None:
         """incoming_call should store snapshot and vignette URLs."""
         result = await coordinator._process_websocket_event(ws_incoming_call)
+        await coordinator.hass.async_block_till_done()
 
         assert result is True
         last = coordinator.data[DATA_LAST_EVENT]
@@ -459,6 +457,7 @@ class TestCallSequence:
 
         # 2. incoming_call with snapshot (overwrites last_event but keeps active_call)
         await coordinator._process_websocket_event(ws_incoming_call)
+        await coordinator.hass.async_block_till_done()
         assert coordinator.active_call is not None
         assert coordinator.data[DATA_LAST_EVENT]["snapshot_url"] == "https://example.com/snapshot.jpg"
 
@@ -502,117 +501,6 @@ class TestCallSequence:
 # =============================================================================
 # Call session management
 # =============================================================================
-
-
-class TestEndCallSession:
-    """Test _end_call_session behavior."""
-
-    async def test_end_call_session_removes_entry(self, coordinator: BticinoIntercomCoordinator) -> None:
-        """Session should be removed from _active_calls."""
-        coordinator._active_calls["mod_x"] = {
-            "started": datetime.now(UTC),
-            "last_seen": datetime.now(UTC),
-            "watchdog": None,
-        }
-        coordinator._end_call_session("mod_x", reason="terminate")
-        assert "mod_x" not in coordinator._active_calls
-
-    async def test_end_call_session_cancels_watchdog(self, coordinator: BticinoIntercomCoordinator) -> None:
-        """An active watchdog task should be cancelled."""
-        watchdog = AsyncMock(spec=asyncio.Task)
-        watchdog.done.return_value = False
-        coordinator._active_calls["mod_x"] = {
-            "started": datetime.now(UTC),
-            "last_seen": datetime.now(UTC),
-            "watchdog": watchdog,
-        }
-        coordinator._end_call_session("mod_x", reason="rescind")
-        watchdog.cancel.assert_called_once()
-
-    async def test_end_call_session_noop_for_unknown_module(self, coordinator: BticinoIntercomCoordinator) -> None:
-        """Ending a session for a module that has no session should not crash."""
-        coordinator._end_call_session("nonexistent", reason="terminate")
-        assert "nonexistent" not in coordinator._active_calls
-
-
-class TestCallSessionWatchdog:
-    """Test _call_session_watchdog timeout behavior."""
-
-    async def test_watchdog_closes_on_inactivity(
-        self,
-        hass: HomeAssistant,
-        coordinator: BticinoIntercomCoordinator,
-    ) -> None:
-        """Watchdog should close the session when no retransmission arrives."""
-        now = datetime.now(UTC)
-        coordinator._active_calls[EXTERNAL_UNIT_ID] = {
-            "started": now - timedelta(seconds=5),
-            "last_seen": now - timedelta(seconds=CALL_RETRANSMIT_WINDOW + 1),
-            "watchdog": None,
-        }
-        with patch(
-            "custom_components.bticino_intercom.coordinator.asyncio.sleep",
-            side_effect=[None, asyncio.CancelledError],
-        ):
-            await coordinator._call_session_watchdog(EXTERNAL_UNIT_ID)
-
-        assert EXTERNAL_UNIT_ID not in coordinator._active_calls
-
-    async def test_watchdog_closes_on_hard_timeout(
-        self,
-        hass: HomeAssistant,
-        coordinator: BticinoIntercomCoordinator,
-    ) -> None:
-        """Watchdog should close the session if it exceeds max duration."""
-        now = datetime.now(UTC)
-        coordinator._active_calls[EXTERNAL_UNIT_ID] = {
-            "started": now - timedelta(seconds=CALL_SESSION_MAX_DURATION + 1),
-            "last_seen": now,
-            "watchdog": None,
-        }
-        with patch(
-            "custom_components.bticino_intercom.coordinator.asyncio.sleep",
-            side_effect=[None, asyncio.CancelledError],
-        ):
-            await coordinator._call_session_watchdog(EXTERNAL_UNIT_ID)
-
-        assert EXTERNAL_UNIT_ID not in coordinator._active_calls
-
-    async def test_watchdog_exits_if_session_removed_externally(
-        self,
-        coordinator: BticinoIntercomCoordinator,
-    ) -> None:
-        """Watchdog should exit cleanly if the session was already removed."""
-        with patch(
-            "custom_components.bticino_intercom.coordinator.asyncio.sleep",
-            side_effect=[None],
-        ):
-            await coordinator._call_session_watchdog(EXTERNAL_UNIT_ID)
-
-
-class TestCloseHistoryEvent:
-    """Test _close_history_event behavior."""
-
-    async def test_close_history_event_noop_without_history(self, coordinator: BticinoIntercomCoordinator) -> None:
-        """Should not crash when history store is None."""
-        coordinator.history = None
-        await coordinator._close_history_event("sess-123", EVENT_TYPE_TERMINATED)
-
-    async def test_close_history_event_noop_without_event_id(self, coordinator: BticinoIntercomCoordinator) -> None:
-        """Should not crash when event_id is None."""
-        coordinator.history = AsyncMock()
-        await coordinator._close_history_event(None, EVENT_TYPE_TERMINATED)
-        coordinator.history.async_close_call.assert_not_called()
-
-    async def test_close_history_event_awaits_close(
-        self,
-        coordinator: BticinoIntercomCoordinator,
-    ) -> None:
-        """Should directly await async_close_call when both history and event_id are present."""
-        mock_history = AsyncMock()
-        coordinator.history = mock_history
-        await coordinator._close_history_event("sess-123", EVENT_TYPE_TERMINATED)
-        mock_history.async_close_call.assert_awaited_once_with(event_id="sess-123", event_type=EVENT_TYPE_TERMINATED)
 
 
 def _polled_call(subtype: str, *, session_id: str = SESSION_ID, age: timedelta = timedelta(minutes=5)) -> dict:
@@ -668,19 +556,19 @@ class TestBackfillHistory:
             ended_at=event["time"] + 4,
         )
 
-    async def test_missed_call_closes_as_terminated(
+    async def test_missed_call_closes_as_missed(
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
-        """A missed call is closed as terminated, not answered."""
+        """A missed call is recorded as the push would have recorded it."""
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL)], {})
 
-        assert history.async_close_call.await_args.kwargs["event_type"] == EVENT_TYPE_TERMINATED
+        assert history.async_close_call.await_args.kwargs["event_type"] == EVENT_TYPE_MISSED_CALL
 
     async def test_skips_call_already_recorded_by_push(
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
         """A call the push already recorded is not recorded twice."""
-        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
 
         history.async_record_call.assert_not_awaited()
@@ -706,6 +594,74 @@ class TestBackfillHistory:
 
         history.async_record_call.assert_not_awaited()
 
+    async def test_a_recorded_call_gets_the_photo_it_lacks(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """Its download failed when the push came. How the call went is known already."""
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
+        history.has_photo.return_value = False
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL)], {})
+
+        assert history.async_record_call.await_args.kwargs["snapshot_url"] == "https://example.com/snap.jpg"
+        history.async_close_call.assert_not_awaited()
+
+    async def test_a_call_cut_off_by_a_restart_gets_its_outcome(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """Nobody was there to see how it ended, and the cloud knows."""
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": None}
+        event = _polled_call(EVENT_TYPE_ACCEPTED_CALL)
+        await coordinator._backfill_history([event], {})
+
+        history.async_close_call.assert_awaited_once_with(
+            event_id=SESSION_ID, event_type=EVENT_TYPE_ANSWERED_ELSEWHERE, ended_at=event["time"] + 4
+        )
+
+    async def test_a_call_still_going_on_is_not_closed_by_a_poll(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock, ws_rtc_offer: dict
+    ) -> None:
+        await coordinator._process_websocket_event(ws_rtc_offer)
+        history.async_close_call.reset_mock()
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": None}
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
+
+        history.async_close_call.assert_not_awaited()
+
+    async def test_an_expired_photo_is_not_asked_for(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
+        history.has_photo.return_value = False
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL, age=timedelta(days=2))], {})
+
+        history.async_record_call.assert_not_awaited()
+
+    async def test_the_photo_can_be_on_the_ring(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """The last step of a call may come without the pictures taken when it rang."""
+        call = _polled_call(EVENT_TYPE_INCOMING_CALL)
+        [ring] = call["subevents"]
+        call["subevents"].append({"type": EVENT_TYPE_MISSED_CALL, "time": ring["time"] + 30, "session_id": SESSION_ID})
+        await coordinator._backfill_history([call], {})
+
+        recorded = history.async_record_call.await_args.kwargs
+        assert recorded["snapshot_url"] == "https://example.com/snap.jpg"
+        assert recorded["vignette_url"] == "https://example.com/vig.jpg"
+
+    async def test_calls_beyond_the_limit_are_not_brought_back(
+        self, hass: HomeAssistant, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """The retention deletes them once a day, and each poll would record them again."""
+        hass.config_entries.async_update_entry(coordinator.entry, options={"history_max_events": 1})
+        calls = [
+            _polled_call(EVENT_TYPE_MISSED_CALL, session_id=f"{hours} hours ago", age=timedelta(hours=hours))
+            for hours in (3, 1, 2)
+        ]
+        await coordinator._backfill_history(calls, {})
+
+        assert [call.kwargs["event_id"] for call in history.async_record_call.await_args_list] == ["1 hours ago"]
+
     async def test_noop_without_history(self, coordinator: BticinoIntercomCoordinator) -> None:
         """Should not crash when history is disabled."""
         coordinator.history = None
@@ -715,22 +671,14 @@ class TestBackfillHistory:
 class TestUpdateLastEvent:
     """Test _update_last_event does not reuse stale subevents."""
 
-    async def test_does_not_reuse_stale_subevents(
-        self, coordinator: BticinoIntercomCoordinator, ws_rtc_offer: dict
-    ) -> None:
+    async def test_does_not_reuse_stale_subevents(self, coordinator: BticinoIntercomCoordinator) -> None:
         """RTC events without subevents must not inherit expired URLs from prior events."""
         stale_subevents = [{"time": 123, "snapshot": {"url": "https://expired.example.com"}}]
         coordinator.data[DATA_LAST_EVENT] = {
             "type": EVENT_TYPE_INCOMING_CALL,
             "subevents": stale_subevents,
         }
-        coordinator._update_last_event(
-            EVENT_TYPE_TERMINATED,
-            EXTERNAL_UNIT_ID,
-            "Citofono",
-            ws_rtc_offer,
-            ws_rtc_offer["extra_params"],
-        )
+        coordinator._update_last_event(EVENT_TYPE_TERMINATED, EXTERNAL_UNIT_ID, SESSION_ID)
         assert coordinator.data[DATA_LAST_EVENT]["subevents"] is None
         assert coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_TERMINATED
 
@@ -785,8 +733,10 @@ class TestCallEventEmission:
         assert len(end_events) == 1
         assert end_events[0].data["reason"] == "terminate"
 
-    async def test_status_incoming_call_fires_ring_with_images(self, hass, coordinator, ws_rtc_offer, ws_incoming_call):
-        """Status incoming_call should fire a ring event with image URLs."""
+    async def test_status_incoming_call_fires_snapshot_with_images(
+        self, hass, coordinator, ws_rtc_offer, ws_incoming_call
+    ):
+        """Status incoming_call should tell where the visitor's photo is."""
         await coordinator._process_websocket_event(ws_rtc_offer)
         await hass.async_block_till_done()
 
@@ -794,11 +744,9 @@ class TestCallEventEmission:
         await coordinator._process_websocket_event(ws_incoming_call)
         await hass.async_block_till_done()
 
-        ring_events = [e for e in events if e.data.get("type") == "ring"]
-        assert len(ring_events) >= 1
-        last_ring = ring_events[-1]
-        assert last_ring.data.get("snapshot_url") is not None
-        assert last_ring.data.get("vignette_url") is not None
+        assert [e.data["type"] for e in events] == ["snapshot"]
+        assert events[0].data["snapshot_url"] is not None
+        assert events[0].data["vignette_url"] is not None
 
     async def test_timeout_fires_end_event(self, hass, coordinator, ws_rtc_offer):
         """Binary sensor timeout should fire an end event with reason=timeout."""
@@ -806,7 +754,7 @@ class TestCallEventEmission:
         await hass.async_block_till_done()
 
         events = async_capture_events(hass, "bticino_intercom_call")
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
+        coordinator.end_ring(coordinator.active_call)
         await hass.async_block_till_done()
 
         end_events = [e for e in events if e.data.get("type") == "end"]
@@ -883,7 +831,6 @@ class TestOfferCopies:
             results = [await coordinator._process_websocket_event(copy) for copy in self._copies(ws_rtc_offer, 9)]
 
         assert results == [True] + [False] * 8
-        assert coordinator.active_call["tag_id"] == "tag-0"
         signaling.set_session_from_push.assert_called_once()
         assert signaling.set_session_from_push.call_args.kwargs["tag_id"] == "tag-0"
         assert caplog.text.count("Incoming call (RTC offer)") == 1
@@ -1012,6 +959,7 @@ class TestStatusPushDedup:
 
     async def test_a_burst_of_pushes_polls_the_api_once(
         self,
+        hass: HomeAssistant,
         coordinator: BticinoIntercomCoordinator,
         ws_incoming_call: dict,
     ) -> None:
@@ -1028,6 +976,7 @@ class TestStatusPushDedup:
                     "extra_params": {**ws_incoming_call["extra_params"], "session_id": f"burst-{n}"},
                 }
                 await coordinator._handle_websocket_message(push)
+            await hass.async_block_till_done()
             coordinator._debounced_refresh.async_cancel()
 
         assert update.await_count == 1
@@ -1165,8 +1114,8 @@ class TestTransientErrorTracking:
 
 class TestEmptyTopology:
     """An empty topology from the cloud must never be reported as success:
-    returning empty data lets platform setup run with zero modules and
-    cleanup_orphaned_entities then permanently deletes registered entities."""
+    returning empty data lets platform setup run with zero modules, and the
+    user is left with no entities until the next reload."""
 
     async def test_empty_homes_without_previous_data_raises(self, coordinator: BticinoIntercomCoordinator) -> None:
         """At first refresh (no previous data), empty homes must raise UpdateFailed."""
@@ -1407,7 +1356,7 @@ class TestBridgeSelection:
 class TestAnsweredCallRingTimeout:
     """The ring timer must not end a call that has been answered (#72).
 
-    The call binary_sensor's 30 s timer fires ``end`` with ``reason=timeout``,
+    The 30 s ring timer fires ``end`` with ``reason=timeout``,
     and the card hangs up on it. That is right for a ring nobody picks up, but
     an answered call lasts longer than the ring: its end comes from the device
     (``terminate``) or from whoever hangs up.
@@ -1416,34 +1365,6 @@ class TestAnsweredCallRingTimeout:
     @staticmethod
     def _end_events(events: list) -> list:
         return [e for e in events if e.data.get("type") == "end"]
-
-    async def test_timeout_after_accepted_call_fires_no_end_event(
-        self, hass, coordinator, ws_rtc_offer, ws_accepted_call
-    ) -> None:
-        await coordinator._process_websocket_event(ws_rtc_offer)
-        await coordinator._process_websocket_event(ws_accepted_call)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
-        # the device's terminate still needs the session id to end the call
-        assert coordinator.active_call is not None
-
-    async def test_timeout_after_home_assistant_answered_fires_no_end_event(
-        self, hass, coordinator, ws_rtc_offer
-    ) -> None:
-        await coordinator._process_websocket_event(ws_rtc_offer)
-        coordinator.mark_call_answered(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
 
     async def test_accepted_call_stops_the_ringing_sensor(self, coordinator, ws_rtc_offer, ws_accepted_call) -> None:
         """The sensor means "ringing": once the call is picked up it turns off."""
@@ -1458,34 +1379,19 @@ class TestAnsweredCallRingTimeout:
 
         assert (False, EXTERNAL_UNIT_ID) in [(args[2], args[3]) for args in signals]
 
-    async def test_status_only_ring_accepted_fires_no_end_on_timeout(
-        self, hass, coordinator, ws_incoming_call, ws_accepted_call
-    ) -> None:
-        """BDIY rings arrive as incoming_call alone, with no RTC offer."""
-        del coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
-        await coordinator._process_websocket_event(ws_incoming_call)
-        await coordinator._process_websocket_event(ws_accepted_call)
-        await hass.async_block_till_done()
-
-        events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
-        await hass.async_block_till_done()
-
-        assert self._end_events(events) == []
-
     async def test_next_ring_after_an_answered_call_times_out_again(
         self, hass, coordinator, ws_rtc_offer, ws_rtc_terminate
     ) -> None:
         """Answering one call must not keep the next, unanswered one ringing."""
         next_ring = {**ws_rtc_offer, "extra_params": {**ws_rtc_offer["extra_params"], "session_id": "next-ring"}}
         await coordinator._process_websocket_event(ws_rtc_offer)
-        coordinator.mark_call_answered(EXTERNAL_UNIT_ID)
+        coordinator.mark_call_answered(SESSION_ID)
         await coordinator._process_websocket_event(ws_rtc_terminate)
         await coordinator._process_websocket_event(next_ring)
         await hass.async_block_till_done()
 
         events = async_capture_events(hass, EVENT_CALL)
-        coordinator.fire_call_timeout(EXTERNAL_UNIT_ID)
+        coordinator.end_ring(coordinator.active_call)
         await hass.async_block_till_done()
 
         end_events = self._end_events(events)
@@ -1496,8 +1402,8 @@ class TestAnsweredCallRingTimeout:
 class TestStatusPushWithoutRtcOffer:
     """Bridges that never send an RTC offer must still drive the call entities.
 
-    BDIY and BNCX report ``incoming_call`` and nothing else, so ``_active_call``
-    stays empty. The dispatch used to be guarded on it, which left
+    BDIY and BNCX report ``incoming_call`` and nothing else, so no
+    offer opens the call. The dispatch used to be guarded on it, which left
     binary_sensor and event silent while only the sensor updated — exactly the
     recorder evidence in #67.
     """
@@ -1514,7 +1420,7 @@ class TestStatusPushWithoutRtcOffer:
     ) -> None:
         """With one external unit and no active call, the signal still fires."""
         self._single_external_unit(coordinator)
-        assert coordinator._active_call is None
+        assert coordinator.active_call is None
 
         signals = []
         with patch(
@@ -1528,10 +1434,12 @@ class TestStatusPushWithoutRtcOffer:
     async def test_missed_call_dispatches_off_signal_for_the_only_external_unit(
         self,
         coordinator: BticinoIntercomCoordinator,
+        ws_incoming_call: dict,
         ws_missed_call: dict,
     ) -> None:
-        """The turn-off path resolves the unit the same way."""
+        """The missed_call names no unit: the one that rang stops ringing."""
         self._single_external_unit(coordinator)
+        await coordinator._process_websocket_event(ws_incoming_call)
 
         signals = []
         with patch(
@@ -1578,7 +1486,7 @@ class TestStatusPushWithoutRtcOffer:
         ws_incoming_call: dict,
     ) -> None:
         """Nothing in the push says which unit rang, so guess nothing."""
-        assert coordinator._active_call is None
+        assert coordinator.active_call is None
 
         signals = []
         with patch(
@@ -1600,7 +1508,7 @@ class TestStatusPushWithoutRtcOffer:
         again — that would only restart the binary_sensor's auto-off timer.
         """
         self._single_external_unit(coordinator)
-        coordinator._active_call = {"module_id": DOORLOCK_ID, "session_id": SESSION_ID}
+        set_call(coordinator, {"module_id": DOORLOCK_ID, "session_id": SESSION_ID})
 
         signals = []
         events = []

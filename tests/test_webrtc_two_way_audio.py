@@ -19,7 +19,7 @@ from webrtc_models import RTCIceCandidateInit
 
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import EXTERNAL_UNIT_ID
+from .conftest import EXTERNAL_UNIT_ID, session_handler, set_call
 
 _OFFER_SDP = "v=0\r\no=- 9 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n"
 _ANSWER_SDP = "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\na=setup:active\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
@@ -33,16 +33,13 @@ def _camera(hass: HomeAssistant, unique_suffix: str):
 
 
 def _external_unit_camera(hass: HomeAssistant):
-    camera = _camera(hass, f"_webrtc_{EXTERNAL_UNIT_ID}")
-    camera.coordinator._active_call = None
-    return camera
+    return _camera(hass, f"_webrtc_{EXTERNAL_UNIT_ID}")
 
 
 def _signaling(hass: HomeAssistant, entry: MockConfigEntry, *, offer_sessions: list[str]):
     """Mock signaling client: each send_offer acks with the next session id."""
     signaling = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
     signaling.ensure_connected = AsyncMock()
-    signaling.resubscribe = AsyncMock()
     signaling.send_offer = AsyncMock(side_effect=list(offer_sessions))
     signaling.send_terminate = AsyncMock()
     signaling.send_candidate = AsyncMock()
@@ -53,10 +50,9 @@ def _signaling(hass: HomeAssistant, entry: MockConfigEntry, *, offer_sessions: l
     return signaling
 
 
-async def _open(camera, ha_session: str, messages: list | None = None) -> None:
+async def _open(camera, ha_session: str, messages: list | None = None, offer: str = _OFFER_SDP) -> None:
     sink = messages if messages is not None else []
-    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, ha_session, sink.append)
-    camera._cancel_answer_watchdog()
+    await camera.async_handle_async_webrtc_offer(offer, ha_session, sink.append)
 
 
 # --- Capability ------------------------------------------------------------
@@ -130,7 +126,7 @@ async def test_closing_a_superseded_stream_leaves_the_new_one_alone(
     await hass.async_block_till_done()
 
     signaling.send_terminate.assert_not_awaited()
-    assert camera._signaling_session_id == "sess-2"
+    assert camera._viewer.device_session == "sess-2"
 
 
 # --- Talk button: close + immediate re-offer ---------------------------------
@@ -172,8 +168,9 @@ async def test_late_terminate_of_the_previous_session_does_not_end_the_new_strea
     messages: list = []
     await _open(camera, "ha-2", messages)
 
-    await signaling._on_event("sess-1", "terminate", {"data": {"error": {"message": "terminate"}}})
-    await signaling._on_answer("sess-2", _ANSWER_SDP)
+    first, second = (call.kwargs["handler"] for call in signaling.send_offer.await_args_list)
+    await first.on_event("sess-1", "terminate", {"data": {"error": {"message": "terminate"}}})
+    await second.on_answer("sess-2", _ANSWER_SDP)
 
     assert not any(isinstance(m, WebRTCError) for m in messages)
     assert any(isinstance(m, WebRTCAnswer) for m in messages)
@@ -186,7 +183,7 @@ async def test_candidates_are_sent_for_the_cameras_session(
     camera = _external_unit_camera(hass)
     signaling = _signaling(hass, mock_setup_entry, offer_sessions=["sess-1"])
     await _open(camera, "ha-1")
-    await signaling._on_answer("sess-1", _ANSWER_SDP)
+    await session_handler(signaling.send_offer).on_answer("sess-1", _ANSWER_SDP)
 
     await camera.async_on_webrtc_candidate("ha-1", RTCIceCandidateInit(candidate="candidate:1", sdp_m_line_index=0))
 
@@ -197,25 +194,29 @@ async def test_candidates_are_sent_for_the_cameras_session(
 
 
 async def test_an_answered_call_is_not_answered_twice(hass: HomeAssistant, mock_setup_entry: MockConfigEntry) -> None:
-    """After the talk button restarts the stream, the ring is already answered.
+    """When the stream restarts, the ring was already answered.
 
     The device's offer was consumed by the first answer, so the second offer
     has to open a live view instead of answering the same call again.
     """
     camera = _external_unit_camera(hass)
     signaling = _signaling(hass, mock_setup_entry, offer_sessions=["sess-live"])
-    camera.coordinator._active_call = {
-        "session_id": "sess-call",
-        "module_id": EXTERNAL_UNIT_ID,
-        "sdp": "v=0\r\no=- 7 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
-    }
+    set_call(
+        camera.coordinator,
+        {
+            "session_id": "sess-call",
+            "module_id": EXTERNAL_UNIT_ID,
+            "sdp": "v=0\r\no=- 7 0 IN IP4 0.0.0.0\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        },
+    )
 
-    await _open(camera, "ha-1")
+    talk = _OFFER_SDP.replace("recvonly", "sendrecv")
+    await _open(camera, "ha-1", offer=talk)
     signaling.send_answer.assert_awaited_once()
     assert signaling.send_answer.call_args.kwargs["session_id"] == "sess-call"
 
     camera.close_webrtc_session("ha-1")
-    await _open(camera, "ha-2")
+    await _open(camera, "ha-2", offer=talk)
     await hass.async_block_till_done()
 
     signaling.send_answer.assert_awaited_once()
@@ -250,7 +251,6 @@ async def test_offer_superseded_while_waiting_for_the_terminate_is_dropped(
     terminated.set()
     await second
     await third
-    camera._cancel_answer_watchdog()
 
     assert signaling.send_offer.await_count == 2  # ha-1 and ha-3, never ha-2
-    assert camera._signaling_session_id == "sess-3"
+    assert camera._viewer.device_session == "sess-3"

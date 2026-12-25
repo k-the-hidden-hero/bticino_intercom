@@ -1,5 +1,6 @@
 """Tests for the BTicino config flow."""
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -330,3 +331,75 @@ async def test_options_flow(
     )
     assert result2["type"] is FlowResultType.CREATE_ENTRY
     assert result2["data"]["light_as_lock"] is True
+
+
+def _token_answer(status: int, payload: dict) -> MagicMock:
+    """A session whose token endpoint always gives this answer."""
+    response = MagicMock(status=status)
+    response.text = AsyncMock(return_value=json.dumps(payload))
+    response.json = AsyncMock(return_value=payload)
+    session = MagicMock(closed=False)
+    session.post.return_value.__aenter__ = AsyncMock(return_value=response)
+    return session
+
+
+@pytest.mark.parametrize("source", [config_entries.SOURCE_USER, config_entries.SOURCE_REAUTH])
+@pytest.mark.parametrize(
+    ("status", "payload", "expected"),
+    [
+        (400, {"error": "invalid_grant"}, "invalid_auth"),
+        (503, {"error": "unavailable"}, "cannot_connect"),
+        (429, {"error": "too many requests"}, "cannot_connect"),
+        (200, {}, "cannot_connect"),
+    ],
+)
+async def test_only_a_refused_password_is_called_wrong(
+    hass: HomeAssistant, mock_config_entry, source: str, status: int, payload: dict, expected: str
+) -> None:
+    """During an outage the form must not tell people that their password is wrong."""
+    mock_config_entry.add_to_hass(hass)
+    context = {"source": source}
+    credentials = {"password": "secret"}
+    if source == config_entries.SOURCE_REAUTH:
+        context["entry_id"] = mock_config_entry.entry_id
+    else:
+        credentials["username"] = "someone@example.com"
+    data = mock_config_entry.data if source == config_entries.SOURCE_REAUTH else None
+    flow = await hass.config_entries.flow.async_init(DOMAIN, context=context, data=data)
+
+    with patch(
+        "custom_components.bticino_intercom.config_flow.async_get_clientsession",
+        return_value=_token_answer(status, payload),
+    ):
+        result = await hass.config_entries.flow.async_configure(flow["flow_id"], credentials)
+
+    assert result["errors"] == {"base": expected}
+
+
+async def test_reauth_checks_the_new_password(hass: HomeAssistant, mock_config_entry) -> None:
+    """The password just typed is the one tried, not the stored one."""
+    mock_config_entry.add_to_hass(hass)
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_REAUTH, "entry_id": mock_config_entry.entry_id},
+        data=mock_config_entry.data,
+    )
+    with patch("custom_components.bticino_intercom.config_flow.AuthHandler") as handler:
+        handler.return_value.get_access_token = AsyncMock(side_effect=AuthError("Invalid credentials"))
+        await hass.config_entries.flow.async_configure(flow["flow_id"], {"password": "new"})
+
+    assert handler.call_args.kwargs["username"] == mock_config_entry.data["username"]
+    assert handler.call_args.kwargs["password"] == "new"
+
+
+async def test_history_options_keep_their_defaults(hass: HomeAssistant, mock_setup_entry) -> None:
+    """Changing one option stores the shown value of the others."""
+    flow = await hass.config_entries.options.async_init(mock_setup_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(flow["flow_id"], {"history_retention_days": 7})
+
+    assert result["data"] == {
+        "light_as_lock": False,
+        "history_enabled": True,
+        "history_retention_days": 7,
+        "history_max_events": 500,
+    }

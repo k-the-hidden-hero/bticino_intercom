@@ -18,7 +18,12 @@ mapping regardless of what is negotiated in the SDP:
 | Codec | SDP Negotiated PT | Device Actually Sends | Chrome PT |
 |-------|------------------|-----------------------|-----------|
 | Opus  | 109 (Firefox)    | **111**               | 111       |
-| H264  | 126 (Firefox)    | **109** (?)           | 109       |
+| H264  | 126 (Firefox)    | not confirmed         | varies    |
+
+> **Note (December 2026):** the audio number is confirmed. For video, 109 was a
+> guess, and other captures do not agree with it: to Safari, which offered 96,
+> the device answered 96, and Chrome's own number changes with its version.
+> Read every "109" for H264 below as unconfirmed.
 
 Firefox receives packets with PT=111 (not in its SDP), cannot identify the
 codec, and drops them. Only 3 tiny H264 packets (SPS/PPS, PT=126) reach

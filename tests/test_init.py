@@ -1,7 +1,8 @@
 """Tests for BTicino integration setup and unload."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+import re
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -10,7 +11,9 @@ from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pybticino.exceptions import ApiError, AuthError
+from homeassistant.loader import async_get_integration
+from pybticino import WebsocketClient
+from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
@@ -27,7 +30,7 @@ from custom_components.bticino_intercom import (
 )
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_ID, HOME_ID, _setup_integration
+from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_ID, HOME_ID, _setup_integration, set_call
 
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
@@ -332,8 +335,7 @@ async def test_empty_topology_at_boot_keeps_entities_and_retries(
 
     A transient empty topology at startup must NOT delete previously
     registered entities: setup has to fail with ConfigEntryNotReady
-    (SETUP_RETRY) instead of proceeding with zero modules and letting
-    cleanup_orphaned_entities wipe the registry.
+    (SETUP_RETRY) instead of proceeding with zero modules.
     """
     mock_config_entry.add_to_hass(hass)
 
@@ -415,6 +417,68 @@ async def test_reload_after_start_leaves_the_spent_listener_alone(
     assert "Unable to remove unknown job listener" not in caplog.text
 
 
+async def test_pushes_start_when_the_setup_ends_during_the_start(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """The start event is over by then, and it does not come twice."""
+    hass.set_state(CoreState.starting)
+    await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+    mock_websocket_client.connect.assert_awaited()
+
+
+async def test_a_long_outage_of_the_push_server_reloads_nothing(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """A reload makes every entity unavailable and closes the video. The next try is enough."""
+    tried_enough = asyncio.Event()
+
+    async def connect() -> None:
+        tries = mock_websocket_client.connect.await_count
+        if tries > 10:
+            tried_enough.set()
+            await asyncio.Event().wait()
+        if tries > 1:
+            raise PyBticinoException("no route to host")
+
+    mock_websocket_client.connect.side_effect = connect
+    with (
+        patch("custom_components.bticino_intercom.BOOT_RETRY_DELAYS", [0]),
+        patch("custom_components.bticino_intercom.RUNTIME_RETRY_DELAYS", [0]),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        await _setup_integration(
+            hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+        await asyncio.wait_for(tried_enough.wait(), timeout=5)
+    reload.assert_not_called()
+
+
+async def test_unload_closes_the_connections_that_were_just_opening(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_signaling_client: AsyncMock
+) -> None:
+    """The hourly change leaves its new push connection here before it closes the old one."""
+    newest = create_autospec(WebsocketClient, instance=True)
+    hass.data[DOMAIN][mock_setup_entry.entry_id][WEBSOCKET_CLIENT_KEY] = newest
+    assert mock_signaling_client.is_connected is False
+
+    assert await hass.config_entries.async_unload(mock_setup_entry.entry_id)
+
+    newest.disconnect.assert_awaited_once()
+    mock_signaling_client.disconnect.assert_awaited_once()
+
+
 async def test_unload_before_start_removes_the_waiting_listener(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -485,17 +549,21 @@ async def test_reject_call_service(
     signaling_client = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
     # Simulate an active call
-    coordinator._active_call = {
-        "session_id": "test-session",
-        "module_id": EXTERNAL_UNIT_ID,
-    }
+    set_call(
+        coordinator,
+        {
+            "session_id": "test-session",
+            "module_id": EXTERNAL_UNIT_ID,
+            "sdp": "v=0",
+        },
+    )
 
     events = async_capture_events(hass, "bticino_intercom_call")
 
     await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
     await hass.async_block_till_done()
 
-    assert coordinator._active_call is None
+    assert coordinator.active_call is None
     signaling_client.send_terminate.assert_called_once_with(session_id="test-session")
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
@@ -527,7 +595,7 @@ async def test_reject_call_without_session_terminates_nothing(
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     signaling_client = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
-    coordinator._active_call = {"session_id": None, "module_id": EXTERNAL_UNIT_ID}
+    set_call(coordinator, {"session_id": None, "module_id": EXTERNAL_UNIT_ID})
 
     events = async_capture_events(hass, "bticino_intercom_call")
 
@@ -535,7 +603,7 @@ async def test_reject_call_without_session_terminates_nothing(
     await hass.async_block_till_done()
 
     signaling_client.send_terminate.assert_not_called()
-    assert coordinator._active_call is None
+    assert coordinator.active_call is None
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
     assert end_events[0].data["reason"] == "rejected"
@@ -646,3 +714,10 @@ async def test_the_bridge_and_its_modules_cannot_be_deleted(
             config_entry_id=mock_setup_entry.entry_id, identifiers={(DOMAIN, module_id)}
         )
         assert not await async_remove_config_entry_device(hass, mock_setup_entry, device), module_id
+
+
+async def test_the_library_is_an_exact_version(hass: HomeAssistant) -> None:
+    """The two change together: a newer library must not reach an older integration by itself."""
+    integration = await async_get_integration(hass, DOMAIN)
+    [requirement] = [r for r in integration.requirements if r.startswith("pybticino")]
+    assert re.fullmatch(r"pybticino==\d+\.\d+\.\d+", requirement)

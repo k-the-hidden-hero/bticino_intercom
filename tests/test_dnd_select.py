@@ -19,6 +19,7 @@ from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
@@ -45,13 +46,10 @@ def mock_modules_data(mock_modules_data: dict[str, Any]) -> dict[str, Any]:
 
 @pytest.fixture
 def mock_account(mock_account: AsyncMock, dnd_config: dict[str, Any]) -> AsyncMock:
-    """Give the topology's module objects their type and name, and the config API."""
-    for module in mock_account.homes[HOME_ID].modules:
-        module.type = module.raw_data["type"]
-        module.name = module.raw_data["name"]
-    mock_account.async_get_do_not_disturb_config = AsyncMock(return_value=dnd_config)
-    mock_account.async_set_do_not_disturb_config = AsyncMock(return_value={"status": "ok"})
-    mock_account.async_get_professional_studio_config = AsyncMock(return_value={"ps_enabled": False})
+    """Answer the config API; Professional Studio is not set up on this unit."""
+    configs = {"id": BRIDGE_MAC, "do_not_disturb": dnd_config, "professional_studio": {"ps_enabled": False}}
+    mock_account.async_get_module_configs.return_value = {"body": {"home": {"modules": [configs]}}}
+    mock_account.async_set_module_configs.return_value = {"status": "ok"}
     return mock_account
 
 
@@ -122,10 +120,37 @@ async def test_selecting_a_mode_writes_it(
     """Each option writes the dnd_mode the app writes."""
     await _select(hass, option)
 
-    kwargs = mock_account.async_set_do_not_disturb_config.call_args.kwargs
-    assert kwargs["dnd_config"] == written
-    assert kwargs["module_id"] == BRIDGE_MAC
-    assert kwargs["module_type"] == "BNC3"
+    mock_account.async_set_module_configs.assert_awaited_once_with(
+        home_id=HOME_ID, module_id=BRIDGE_MAC, module_type="BNC3", configs={"do_not_disturb": written}
+    )
+
+
+async def test_a_written_mode_shows_at_once(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_account: AsyncMock
+) -> None:
+    """The next poll is up to 5 minutes away, and nothing is read in between."""
+    reads = mock_account.async_get_module_configs.await_count
+
+    await _select(hass, "always_muted")
+
+    assert hass.states.get(_entity_id(hass, SELECT_DOMAIN, SELECT_UNIQUE_ID)).state == "always_muted"
+    assert mock_account.async_get_module_configs.await_count == reads
+
+
+async def test_the_mode_is_unavailable_until_it_could_be_read(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_account: AsyncMock
+) -> None:
+    """Without a config there is no mode to show; the entity comes back by itself."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    entity_id = _entity_id(hass, SELECT_DOMAIN, SELECT_UNIQUE_ID)
+
+    coordinator.async_set_updated_data({**coordinator.data, "configs": {}})
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "unavailable"
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "ringtone_on"
 
 
 async def test_temporary_mute_uses_the_duration_entity(
@@ -146,22 +171,30 @@ async def test_temporary_mute_uses_the_duration_entity(
 
     await _select(hass, "temporarily_muted")
 
-    assert mock_account.async_set_do_not_disturb_config.call_args.kwargs["dnd_config"] == {
-        "dnd_mode": 1,
-        "dnd_enabled": True,
-        "dnd_duration": 15,
-        "dnd_end_time_duration": int(now.timestamp() * 1000) + 15 * 60_000,
+    assert mock_account.async_set_module_configs.call_args.kwargs["configs"] == {
+        "do_not_disturb": {
+            "dnd_mode": 1,
+            "dnd_enabled": True,
+            "dnd_duration": 15,
+            "dnd_end_time_duration": int(now.timestamp() * 1000) + 15 * 60_000,
+        }
     }
+    state = hass.states.get(_entity_id(hass, SELECT_DOMAIN, SELECT_UNIQUE_ID))
+    assert state.state == "temporarily_muted"
+    assert state.attributes["muted_until"] == "2026-11-05T12:15:00+00:00"
 
 
 async def test_a_rejected_write_is_reported(
     hass: HomeAssistant, mock_setup_entry: MockConfigEntry, mock_account: AsyncMock
 ) -> None:
-    """A write the cloud does not accept fails the service call."""
-    mock_account.async_set_do_not_disturb_config.return_value = {"status": "error"}
+    """A write the cloud does not accept fails the service call and changes nothing."""
+    mock_account.async_set_module_configs.side_effect = ApiError(200, "Command refused")
 
-    with pytest.raises(HomeAssistantError):
+    with pytest.raises(HomeAssistantError) as error:
         await _select(hass, "always_muted")
+
+    assert error.value.translation_key == "command_failed"
+    assert hass.states.get(_entity_id(hass, SELECT_DOMAIN, SELECT_UNIQUE_ID)).state == "ringtone_on"
 
 
 async def test_the_old_switch_is_removed_from_the_registry(

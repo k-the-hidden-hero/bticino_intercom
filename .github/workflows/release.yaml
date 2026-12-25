@@ -6,8 +6,15 @@ on:
       - 'v*'
 
 jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+
   release:
     name: Create Release
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -16,24 +23,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - uses: "home-assistant/actions/hassfest@master"
-        name: HassFest
-
-      - name: HACS validation
-        uses: "hacs/action@main"
-        with:
-          category: "integration"
+      # Home Assistant shows the manifest's version, whatever the tag says.
+      - name: Check that the tag matches the manifest
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version custom_components/bticino_intercom/manifest.json)"
 
       - name: Get version from tag
         id: get_version
         run: |
           VERSION=${GITHUB_REF#refs/tags/}
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           # Mark as prerelease if tag contains -dev, -alpha, -beta, -rc
           if [[ "$VERSION" == *-dev* ]] || [[ "$VERSION" == *-alpha* ]] || [[ "$VERSION" == *-beta* ]] || [[ "$VERSION" == *-rc* ]]; then
-            echo "PRERELEASE=true" >> $GITHUB_ENV
+            echo "PRERELEASE=true" >> "$GITHUB_ENV"
           else
-            echo "PRERELEASE=false" >> $GITHUB_ENV
+            echo "PRERELEASE=false" >> "$GITHUB_ENV"
           fi
 
       - name: Package integration into zip

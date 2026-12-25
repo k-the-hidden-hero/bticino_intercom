@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
+from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
@@ -82,6 +84,7 @@ def mock_modules_data() -> dict[str, Any]:
             "type": "BNDL",
             "name": "Porta Esterna",
             "reachable": True,
+            "last_user_interaction": 1700000000,
             "bridge": BRIDGE_MAC,
             "variant": "BNDL:bndl_doorlock",
         },
@@ -90,6 +93,7 @@ def mock_modules_data() -> dict[str, Any]:
             "type": "BNSL",
             "name": "Luci Scale",
             "reachable": True,
+            "last_user_interaction": 1700000000,
             "bridge": BRIDGE_MAC,
             "variant": "BNSL:bnsl_staircase_light",
         },
@@ -126,11 +130,11 @@ def mock_events_history() -> list[dict[str, Any]]:
 
 
 @pytest.fixture
-def coordinator(
+async def coordinator(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_modules_data: dict[str, Any],
-) -> BticinoIntercomCoordinator:
+) -> AsyncGenerator[BticinoIntercomCoordinator]:
     """Create a coordinator with pre-populated module data."""
     mock_config_entry.add_to_hass(hass)
 
@@ -154,7 +158,8 @@ def coordinator(
     coord._main_device_id = BRIDGE_MAC
     coord._home_name = "MyHome"
 
-    return coord
+    yield coord
+    await coord.async_shutdown()
 
 
 # --- WebSocket event fixtures (from real captured data) ---
@@ -277,7 +282,7 @@ def ws_accepted_call() -> dict[str, Any]:
             "camera_id": BRIDGE_MAC,
             "event_id": "69ca7a5fa249cd0e436e9bc4",
             "subevent_id": "69ca7a69b130821bfe0d2516",
-            "session_id": "f26a5d46-9670-45f7-98b9-c2362c0729d7",
+            "session_id": SESSION_ID,
         },
     }
 
@@ -288,16 +293,15 @@ def ws_accepted_call() -> dict[str, Any]:
 @pytest.fixture
 def mock_auth_handler() -> AsyncMock:
     """Create a persistent mock AuthHandler."""
-    mock_auth = AsyncMock()
-    mock_auth.get_access_token = AsyncMock(return_value="fake_token")
-    mock_auth.set_tokens = MagicMock()
-    mock_auth.close_session = AsyncMock()
+    mock_auth = create_autospec(AuthHandler, instance=True)
+    mock_auth.get_access_token.return_value = "fake_token"
     return mock_auth
 
 
 def _build_account(modules_data: dict[str, Any], events_history: list[dict[str, Any]]) -> AsyncMock:
-    """Build a mock AsyncAccount for a given topology."""
-    mock_acct = AsyncMock()
+    """Build a mock AsyncAccount for a given topology, with the library's real signatures."""
+    mock_acct = create_autospec(AsyncAccount, instance=True)
+    mock_acct.auth_handler = create_autospec(AuthHandler, instance=True)
     mock_acct.homes = {
         HOME_ID: MagicMock(
             id=HOME_ID,
@@ -306,19 +310,9 @@ def _build_account(modules_data: dict[str, Any], events_history: list[dict[str, 
             modules=[MagicMock(id=mid, raw_data=mdata) for mid, mdata in modules_data.items()],
         )
     }
-    mock_acct.async_update_topology = AsyncMock()
-    mock_acct.async_get_home_status = AsyncMock(
-        return_value={
-            "body": {"home": {"modules": list(modules_data.values())}},
-        }
-    )
-    mock_acct.async_get_events = AsyncMock(
-        return_value={
-            "body": {"home": {"events": events_history}},
-        }
-    )
-    mock_acct.async_get_turn_servers = AsyncMock(return_value=[])
-    mock_acct.async_set_module_state = AsyncMock()
+    mock_acct.async_get_home_status.return_value = {"body": {"home": {"modules": list(modules_data.values())}}}
+    mock_acct.async_get_events.return_value = {"body": {"home": {"events": events_history}}}
+    mock_acct.async_get_turn_servers.return_value = []
     return mock_acct
 
 
@@ -343,21 +337,16 @@ def mock_account_voice_only(mock_modules_data_voice_only, mock_events_history) -
 @pytest.fixture
 def mock_websocket_client() -> AsyncMock:
     """Create a persistent mock WebsocketClient."""
-    mock_ws = AsyncMock()
-    mock_ws.connect = AsyncMock()
-    mock_ws.disconnect = AsyncMock()
-    mock_ws.get_listener_task = MagicMock(return_value=None)
+    mock_ws = create_autospec(WebsocketClient, instance=True)
+    mock_ws.get_listener_task.return_value = None
     return mock_ws
 
 
 @pytest.fixture
 def mock_signaling_client() -> AsyncMock:
     """Create a persistent mock SignalingClient."""
-    mock_sig = AsyncMock()
+    mock_sig = create_autospec(SignalingClient, instance=True)
     mock_sig.is_connected = False
-    # set_session_from_push is a sync method in pybticino — use MagicMock
-    # to avoid "coroutine never awaited" warnings from AsyncMock
-    mock_sig.set_session_from_push = MagicMock()
     return mock_sig
 
 
@@ -557,3 +546,13 @@ async def mock_setup_entry_eos(
         mock_websocket_client,
         mock_signaling_client,
     )
+
+
+def set_call(coordinator, call: dict) -> None:
+    """Put a call in progress on a unit, without the pushes that would open it."""
+    coordinator._active_calls = {call["module_id"]: call}
+
+
+def session_handler(mock: AsyncMock):
+    """Return the handler the camera gave with its last offer or answer."""
+    return mock.await_args.kwargs["handler"]
