@@ -1,6 +1,6 @@
 """Tests for the BTicino WebRTC camera entity."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
@@ -10,6 +10,7 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
+from custom_components.bticino_intercom.history import EventHistoryStore
 
 from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_2_ID
 
@@ -418,7 +419,7 @@ def _install_history(hass, entry, tmp_path, events: list[dict]) -> None:
     """Install a fake history store whose snapshots contain their event id."""
     for event in events:
         (tmp_path / f"{event['event_id']}.jpg").write_bytes(event["event_id"].encode())
-    store = MagicMock()
+    store = create_autospec(EventHistoryStore, instance=True)
     store.list_events.side_effect = lambda *, limit=None, module_id=None: [
         e for e in events if module_id is None or e["module_id"] == module_id
     ][:limit]
