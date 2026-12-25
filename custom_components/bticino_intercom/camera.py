@@ -83,8 +83,9 @@ async def async_setup_entry(
     account: AsyncAccount = hass.data[DOMAIN][entry.entry_id]["account"]
     signaling_client: SignalingClient = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
+    # Before the cameras exist: a stream keeps the servers it started with.
     turn_servers = TurnServers(account)
-    entry.async_create_background_task(hass, turn_servers.async_refresh(), f"{DOMAIN} TURN servers")
+    await turn_servers.async_refresh()
     entry.async_on_unload(async_track_time_interval(hass, turn_servers.async_refresh, TURN_CHECK_INTERVAL))
 
     def _create_entity(module_id: str, module_data: dict[str, Any]) -> Camera | None:

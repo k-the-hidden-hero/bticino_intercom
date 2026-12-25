@@ -1,5 +1,6 @@
 """Tests for the TURN credentials of the WebRTC cameras."""
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -42,6 +43,34 @@ async def test_turn_credentials_are_shared_and_renewed(
     for camera in cameras:
         servers = camera._async_get_webrtc_client_configuration().configuration.ice_servers
         assert [server.username for server in servers] == ["new"]
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_cameras_wait_for_the_first_turn_credentials(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """A stream keeps the servers it started with, so none may start before they are here."""
+    cameras_meanwhile = None
+
+    async def slow_fetch() -> list[dict]:
+        nonlocal cameras_meanwhile
+        for _ in range(50):
+            await asyncio.sleep(0)
+        cameras_meanwhile = hass.states.async_entity_ids("camera")
+        return [{"urls": ["turn:turn.example:443"], "username": "user", "credential": "secret"}]
+
+    mock_account.async_get_turn_servers.side_effect = slow_fetch
+    await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+
+    assert cameras_meanwhile == []
+    assert hass.states.async_entity_ids("camera")
 
 
 @pytest.mark.usefixtures("enable_custom_integrations")
