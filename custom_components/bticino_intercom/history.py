@@ -31,6 +31,7 @@ from .const import (
     DOMAIN,
     EVENT_TYPE_ACCEPTED_CALL,
     EVENT_TYPE_ANSWERED_ELSEWHERE,
+    EVENT_TYPE_MISSED_CALL,
     HISTORY_DEFAULT_MAX_EVENTS,
     HISTORY_DEFAULT_RETENTION_DAYS,
     HISTORY_MAX_MAX_EVENTS,
@@ -227,8 +228,9 @@ class EventHistoryStore:
     ) -> None:
         """Record how a call went, and when.
 
-        A call somebody answered stays answered: the pushes that follow only
-        tell when it ended.
+        A call somebody answered stays answered when it ends. Only a missed
+        call says otherwise: somebody took the video, which silences the other
+        clients, and never talked (#72).
         """
         async with self._lock:
             record = next((e for e in self._events if e.get("event_id") == event_id), None)
@@ -236,7 +238,7 @@ class EventHistoryStore:
                 _LOGGER.debug("async_close_call: no record for event_id=%s", event_id)
                 return
             record["ended_at"] = ended_at or _now_ts()
-            if not record.get("answered"):
+            if not record.get("answered") or event_type == EVENT_TYPE_MISSED_CALL:
                 record["event_type"] = event_type
                 record["answered"] = event_type in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE)
 

@@ -42,17 +42,6 @@ SUBTYPE_STAIRCASE_LIGHT = "bnsl_staircase_light"
 SUBTYPE_EXTERNAL_UNIT = "bneu_external_unit"
 # Add other known subtypes here if needed
 
-# Mapping from subtype to Home Assistant platform/domain
-SUBTYPE_TO_PLATFORM = {
-    SUBTYPE_DOORLOCK: Platform.LOCK,
-    SUBTYPE_STAIRCASE_LIGHT: Platform.LIGHT,
-    SUBTYPE_EXTERNAL_UNIT: Platform.BINARY_SENSOR,  # Assuming external unit acts as a doorbell sensor
-}
-
-
-# Push types from websocket
-PUSH_TYPE_RTC = "rtc"  # Base type for RTC events
-
 # Dispatcher signal
 SIGNAL_CALL_RECEIVED = f"{DOMAIN}_call_received"
 
@@ -71,9 +60,6 @@ DATA_LAST_EVENT = "last_event"
 
 # Coordinator update interval (in minutes)
 UPDATE_INTERVAL = 5
-
-# Light specific constants
-LIGHT_AUTO_OFF_DELAY = 10  # seconds
 
 # Lock specific constants
 LOCK_RELOCK_DELAY = 5  # seconds

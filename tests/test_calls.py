@@ -240,6 +240,18 @@ async def test_an_answered_call_stays_answered_when_it_ends(home, ws_rtc_offer, 
     assert home.coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_TERMINATED
 
 
+async def test_a_visitor_somebody_only_looked_at_on_a_phone_is_a_missed_call(
+    home, ws_rtc_offer, ws_rtc_rescind, ws_missed_call
+):
+    """The rescind says that the video was taken, not that anybody talked."""
+    await home.push(ws_rtc_offer)
+    await home.push(ws_rtc_rescind)
+    assert home.history()["answered"] is True
+    await home.push(ws_missed_call)
+
+    assert (home.history()["event_type"], home.history()["answered"]) == (EVENT_TYPE_MISSED_CALL, False)
+
+
 async def test_a_ring_nobody_answers_is_a_missed_call(hass, home, ws_rtc_offer, freezer):
     await home.push(ws_rtc_offer)
     freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
