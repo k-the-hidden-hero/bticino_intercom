@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "فتح المدخل المتصل"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "عدم الإزعاج",

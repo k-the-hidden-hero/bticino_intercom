@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Deschide intrarea care sună"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Nu deranja",

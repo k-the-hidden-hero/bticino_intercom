@@ -150,6 +150,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         self._backfill_task: asyncio.Task | None = None
         # Calls not over yet, by the unit that rings; the latest is the last.
         self._active_calls: dict[str, dict[str, Any]] = {}
+        # Units whose live view is open here.
+        self._live_views: frozenset[str] = frozenset()
         # Sessions of the calls a camera of ours took. Kept after the call: the
         # cloud may report it as missed seconds after it was hung up here.
         self._taken_sessions: deque[str] = deque(maxlen=TAKEN_SESSIONS_REMEMBERED)
@@ -189,6 +191,23 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             if not call.get("answered") and session_id in (None, call.get("session_id")):
                 return call
         return None
+
+    @property
+    def units_in_session(self) -> set[str]:
+        """Return the units that ring, are in a call or show their video here.
+
+        The unit may not be among the modules, and a call that does not say
+        where it comes from counts under the bridge.
+        """
+        return self._live_views | {call["module_id"] or call["device_id"] for call in self._active_calls.values()}
+
+    @callback
+    def async_set_live_view(self, module_id: str, is_open: bool) -> None:
+        """Record that a unit's live view opened or closed."""
+        views = self._live_views | {module_id} if is_open else self._live_views - {module_id}
+        if views != self._live_views:
+            self._live_views = views
+            self.async_update_listeners()
 
     async def async_shutdown(self) -> None:
         """Stop the ring timers with the coordinator."""

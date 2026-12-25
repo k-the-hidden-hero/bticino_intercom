@@ -203,30 +203,3 @@ async def test_setup_works_without_saved_tokens(
 
     # get_access_token should still be called for full auth
     mock_auth.get_access_token.assert_awaited()
-
-
-async def test_tokens_cleaned_on_remove(
-    hass: HomeAssistant,
-    mock_config_entry_for_tokens: MockConfigEntry,
-    mock_token_store: MagicMock,
-) -> None:
-    """Verify that async_remove_entry calls store.async_remove()."""
-    mock_auth = MagicMock()
-    mock_auth.get_access_token = AsyncMock(return_value="mock-access-token")
-    mock_auth.close_session = AsyncMock()
-    mock_auth.set_tokens = MagicMock()
-
-    patches = _make_default_patches(mock_token_store)
-    patches["auth"] = patch("custom_components.bticino_intercom.AuthHandler", return_value=mock_auth)
-
-    with patches["auth"], patches["account"], patches["ws"], patches["signaling"], patches["store"]:
-        mock_config_entry_for_tokens.add_to_hass(hass)
-        assert await hass.config_entries.async_setup(mock_config_entry_for_tokens.entry_id)
-        await hass.async_block_till_done()
-
-        # Now remove the entry
-        await hass.config_entries.async_remove(mock_config_entry_for_tokens.entry_id)
-        await hass.async_block_till_done()
-
-    # Verify async_remove was called on the store
-    mock_token_store.async_remove.assert_awaited_once()

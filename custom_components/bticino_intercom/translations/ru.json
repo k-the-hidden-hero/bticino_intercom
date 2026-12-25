@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Открыть вызывающий вход"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Не беспокоить",

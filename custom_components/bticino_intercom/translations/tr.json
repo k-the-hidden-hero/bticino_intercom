@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Çağrı yapan girişi aç"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Rahatsız etmeyin",

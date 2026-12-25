@@ -60,6 +60,11 @@
     }
   },
   "entity": {
+    "button": {
+      "open_entrance": {
+        "name": "Bellende ingang openen"
+      }
+    },
     "select": {
       "do_not_disturb": {
         "name": "Niet storen",

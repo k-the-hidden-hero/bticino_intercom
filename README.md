@@ -44,6 +44,7 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 | **Camera** | WebRTC live video streaming and event snapshots. One entity per external unit. |
 | **Event** | Doorbell ring detection (`EventDeviceClass.DOORBELL`). Fires on incoming calls. |
 | **Lock** | Control door locks (BNDL modules). Open/close with optimistic state and automatic relock timer. |
+| **Button — Open calling entrance** | Opens the door of the external unit that rings, is in a call or shows its live view in Home Assistant, like the key on the live video of the app. It is unavailable the rest of the time, when the intercom would open nothing, and while two units are in session, because the wrong door could open. For the installations where no **Lock** opens the street door. |
 | **Binary Sensor** | On while an external unit (BNEU) rings: until somebody answers or rejects the call, 30 seconds at most. |
 | **Sensor — Last Event** | What happened in the last call (incoming, accepted, missed, answered elsewhere, terminated), with timestamp and snapshot URLs. |
 | **Sensor — Last Call Timestamp** | Timestamp sensor for the most recent completed call. |
