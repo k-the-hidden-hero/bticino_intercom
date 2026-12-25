@@ -40,7 +40,6 @@ def _signaling(hass: HomeAssistant, entry: MockConfigEntry, *, offer_sessions: l
     """Mock signaling client: each send_offer acks with the next session id."""
     signaling = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
     signaling.ensure_connected = AsyncMock()
-    signaling.resubscribe = AsyncMock()
     signaling.send_offer = AsyncMock(side_effect=list(offer_sessions))
     signaling.send_terminate = AsyncMock()
     signaling.send_candidate = AsyncMock()

@@ -239,7 +239,6 @@ def _prep_offer_signaling(hass, entry, *, session_id: str):
     """Configure the shared mock signaling client for an offer-mode test."""
     signaling = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
     signaling.ensure_connected = AsyncMock()
-    signaling.resubscribe = AsyncMock()
     signaling.send_offer = AsyncMock(return_value=session_id)
     signaling.send_terminate = AsyncMock()
     signaling.session_id = session_id

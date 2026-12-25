@@ -119,6 +119,28 @@ async def test_the_end_of_one_call_leaves_the_other_ringing(hass, home, ws_rtc_o
     assert home.signaling.send_answer.await_args.kwargs["session_id"] == OTHER_SESSION
 
 
+async def test_a_call_answered_at_one_entrance_leaves_the_other_ringing(home, ws_rtc_offer, ws_accepted_call):
+    await home.push(ws_rtc_offer)
+    await home.push(_push(ws_rtc_offer, OTHER_SESSION, EXTERNAL_UNIT_2_ID))
+    await home.push(ws_accepted_call)
+
+    assert home.ringing().state == "off"
+    assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
+    assert home.history()["answered"]
+    assert not home.history(OTHER_SESSION)["answered"]
+
+
+async def test_hanging_up_at_one_entrance_leaves_the_other_ringing(hass, home, ws_rtc_offer):
+    await home.push(ws_rtc_offer)
+    await home.push(_push(ws_rtc_offer, OTHER_SESSION, EXTERNAL_UNIT_2_ID))
+    await home.open_camera("screen")
+    home.camera.close_webrtc_session("screen")
+    await hass.async_block_till_done()
+
+    assert home.ringing().state == "off"
+    assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
+
+
 async def test_the_end_of_an_older_call_leaves_a_ring_alone(home, ws_rtc_offer, ws_rtc_terminate):
     """An end that names a call this home does not know ends no other call."""
     await home.push(ws_rtc_offer)
@@ -723,6 +745,26 @@ async def test_two_cameras_open_together_each_get_their_own_video(home):
     await handlers[1].on_event("view-2", "terminate", {"data": {"error": {"message": "Max number of peers reached"}}})
     assert [type(message) for message in first] == [WebRTCAnswer]
     assert _errors(second) == ["terminate"]
+
+
+async def test_a_screen_that_only_listens_gets_sound(home):
+    """The device sends sound only to who offers to talk, and the browser takes no answer to that."""
+    messages = await home.open_camera("screen", offer=WATCH)
+    offer = home.signaling.send_offer.await_args.kwargs
+    assert "a=sendrecv" in offer["sdp"]
+
+    await offer["handler"].on_answer("view-1", DEVICE_OFFER)
+    assert "a=sendonly" in messages[0].answer
+    assert "a=sendrecv" not in messages[0].answer
+
+
+async def test_an_answer_without_video_is_completed(home):
+    """The indoor monitor has no camera, and Chrome refuses an answer with a section less."""
+    messages = await home.open_camera(
+        "screen", offer=f"{TALK}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=recvonly\r\n"
+    )
+    await home.signaling.send_offer.await_args.kwargs["handler"].on_answer("view-1", DEVICE_OFFER)
+    assert "m=video 0 " in messages[0].answer
 
 
 async def test_a_refused_offer_reaches_the_screen(home):

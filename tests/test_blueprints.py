@@ -181,6 +181,17 @@ async def test_one_tap_opens_one_door(hass, start, phone, doors, blueprint):
 
 
 @pytest.mark.parametrize("blueprint", DOOR_NOTIFICATIONS)
+async def test_a_ring_nobody_reacts_to_opens_no_door(hass, start, phone, doors, blueprint, caplog):
+    await start(_notification(blueprint, phone))
+    await _ring(hass)
+    assert phone.buttons
+
+    await _pass_time(hass, 301)
+    assert _opened(doors) == []
+    assert "Error" not in caplog.text
+
+
+@pytest.mark.parametrize("blueprint", DOOR_NOTIFICATIONS)
 async def test_the_button_still_opens_during_the_conversation(hass, start, phone, doors, blueprint):
     await start(_notification(blueprint, phone))
     await _ring(hass)
@@ -253,9 +264,10 @@ async def test_auto_open_works_without_a_phone(hass, start, doors):
     assert _opened(doors) == ["lock.front"]
 
 
-async def test_auto_open_keeps_to_its_hours(hass, start, doors):
-    later = [(dt_util.now() + timedelta(hours=hours)).strftime("%H:%M:%S") for hours in (1, 2)]
-    await start(_auto_open(time_start=later[0], time_end=later[1]))
+@pytest.mark.parametrize("window", [(1, 2), (-2, -1)])
+async def test_auto_open_keeps_to_its_hours(hass, start, doors, window):
+    start_at, end_at = [(dt_util.now() + timedelta(hours=hours)).strftime("%H:%M:%S") for hours in window]
+    await start(_auto_open(time_start=start_at, time_end=end_at))
     await _ring(hass)
     assert _opened(doors) == []
 

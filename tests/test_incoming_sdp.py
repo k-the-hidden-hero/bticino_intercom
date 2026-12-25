@@ -104,7 +104,6 @@ async def incoming_camera(hass, mock_setup_entry):
     )
     signaling = camera._signaling
     signaling.ensure_connected = AsyncMock()
-    signaling.resubscribe = AsyncMock()
     signaling.send_answer = AsyncMock(return_value={})
     signaling.send_player = AsyncMock(return_value={})
     camera.coordinator.incoming_call_event("ring-1").set()

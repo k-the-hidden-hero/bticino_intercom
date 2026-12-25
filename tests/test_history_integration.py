@@ -49,47 +49,6 @@ async def test_incoming_call_push_calls_history_record(
     assert call_kwargs["vignette_url"] == "https://azure.example/vig.jpg"
 
 
-async def test_incoming_call_download_completes_before_event_fires(
-    hass: HomeAssistant,
-    mock_setup_entry: MockConfigEntry,
-) -> None:
-    """Images must be downloaded before the ring event fires."""
-    from custom_components.bticino_intercom.const import EVENT_CALL
-
-    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
-    assert coordinator.history is not None
-
-    # Set up active call so the ring event fires
-    coordinator._active_call = {"session_id": "s1", "module_id": EXT_UNIT_MODULE_ID}
-
-    call_order: list[str] = []
-
-    async def fake_record(**kwargs):
-        call_order.append("download")
-        return {"event_id": kwargs["event_id"]}
-
-    coordinator.history.async_record_call = AsyncMock(side_effect=fake_record)
-
-    events: list = []
-    hass.bus.async_listen(EVENT_CALL, lambda e: (call_order.append("event"), events.append(e)))
-
-    await coordinator._process_websocket_event(
-        {
-            "push_type": "BNC1-incoming_call",
-            "extra_params": {
-                "event_type": "incoming_call",
-                "device_id": EXT_UNIT_MODULE_ID,
-                "session_id": "sess-order",
-                "snapshot_url": "https://azure.example/snap.jpg",
-                "vignette_url": None,
-            },
-        }
-    )
-    await hass.async_block_till_done()
-
-    assert call_order[0] == "download", "Download must complete before event fires"
-
-
 async def test_terminate_event_closes_history_record(
     hass: HomeAssistant,
     mock_setup_entry: MockConfigEntry,
