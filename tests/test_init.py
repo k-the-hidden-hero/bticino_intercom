@@ -7,10 +7,10 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_START
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pybticino.exceptions import ApiError, AuthError
+from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
@@ -500,6 +500,105 @@ async def test_reject_call_service(
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
     assert end_events[0].data["reason"] == "rejected"
+
+
+async def test_reject_call_connects_the_signaling_client_first(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+    enable_custom_integrations: None,
+) -> None:
+    """A ring can be rejected when no stream has opened the connection yet.
+
+    The signaling client connects with the first stream, and connecting drops
+    the sessions it knew: the call has to be set again before its terminate.
+    """
+    entry = await _setup_integration(
+        hass,
+        mock_config_entry,
+        mock_auth_handler,
+        mock_account,
+        mock_websocket_client,
+        mock_signaling_client,
+    )
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator._active_call = {
+        "session_id": "test-session",
+        "module_id": EXTERNAL_UNIT_ID,
+        "tag_id": "test-tag",
+        "correlation_id": 7,
+        "device_id": BRIDGE_MAC,
+    }
+    connected = False
+    sessions: dict[str, dict[str, str]] = {}
+    terminated: list[str] = []
+
+    async def connect() -> None:
+        nonlocal connected
+        connected = True
+        sessions.clear()
+
+    async def terminate(session_id: str) -> None:
+        if not connected:
+            raise PyBticinoException("Signaling WS not connected")
+        if session_id in sessions:
+            terminated.append(session_id)
+
+    mock_signaling_client.ensure_connected.side_effect = connect
+    mock_signaling_client.set_session_from_push.side_effect = lambda **session: sessions.update(
+        {session.pop("session_id"): session}
+    )
+    mock_signaling_client.send_terminate.side_effect = terminate
+
+    await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
+
+    assert terminated == ["test-session"]
+    assert sessions["test-session"] == {"tag_id": "test-tag", "correlation_id": "7", "device_id": BRIDGE_MAC}
+    assert coordinator._active_call is None
+
+
+@pytest.mark.parametrize("failing_step", ["ensure_connected", "resubscribe", "send_terminate"])
+async def test_reject_call_reports_a_failure_and_keeps_the_call(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+    enable_custom_integrations: None,
+    failing_step: str,
+) -> None:
+    """The intercom still rings when the terminate can't go out, so the call can be tried again."""
+    entry = await _setup_integration(
+        hass,
+        mock_config_entry,
+        mock_auth_handler,
+        mock_account,
+        mock_websocket_client,
+        mock_signaling_client,
+    )
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator._active_call = {"session_id": "test-session", "module_id": EXTERNAL_UNIT_ID}
+    events = async_capture_events(hass, "bticino_intercom_call")
+    step = getattr(mock_signaling_client, failing_step)
+    step.side_effect = PyBticinoException("no connection")
+
+    with pytest.raises(HomeAssistantError, match="no connection"):
+        await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
+    await hass.async_block_till_done()
+
+    assert coordinator._active_call is not None
+    assert not events
+
+    step.side_effect = None
+    await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
+    await hass.async_block_till_done()
+
+    assert coordinator._active_call is None
+    assert [event.data["reason"] for event in events] == ["rejected"]
 
 
 async def test_reject_call_without_session_terminates_nothing(

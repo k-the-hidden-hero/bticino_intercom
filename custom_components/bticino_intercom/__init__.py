@@ -29,7 +29,12 @@ from homeassistant.core import (
 from homeassistant.core import (
     Event as HAEvent,  # Re-add HAEvent type hint
 )
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -348,10 +353,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Name the call's own session: without an id the signaling client
             # falls back to its most recent one, which may be a live view.
             try:
+                # The signaling socket opens with the first stream, so a ring
+                # may well find it closed, or idle since yesterday.
+                await sig.ensure_connected()
+                await sig.resubscribe()
+                # Opening a new connection forgets the sessions of the old one,
+                # and a terminate for an unknown session is not sent at all.
+                correlation_id = active_call.get("correlation_id")
+                sig.set_session_from_push(
+                    session_id=session_id,
+                    tag_id=active_call.get("tag_id") or "",
+                    correlation_id="" if correlation_id is None else str(correlation_id),
+                    device_id=active_call.get("device_id"),
+                )
                 await sig.send_terminate(session_id=session_id)
-            except Exception:
-                _LOGGER.exception("reject_call: failed to send terminate")
-                return
+            except Exception as err:
+                # The intercom is still ringing: leave the call open, so that
+                # it can be answered or rejected again.
+                raise HomeAssistantError(f"Could not reject the call: {err}") from err
         else:
             _LOGGER.debug("reject_call: the call has no signaling session, nothing to terminate")
         coord._mark_session_closed(ring_session_id)
