@@ -18,9 +18,10 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 >
 > If your device uses the old "BTicino Door Entry" app, it is not compatible. BTicino has announced migration to the Netatmo platform — check with BTicino support for your device's status.
 >
-> EasyKit WiFi kits (e.g. 310913, 360910) are supported since v2.0.4. On EasyKit's `BDIY`
-> bridge an incoming call's offer arrives only over FCM, so answering a ring from Home
-> Assistant is not supported yet. The work is under way in [#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72).
+> EasyKit WiFi kits (e.g. 310913, 360910) are supported since v2.0.4. On some models the
+> video of a ring arrives only as a phone notification (FCM), so Home Assistant rings and
+> shows the photo, but cannot answer yet: EasyKit (`BDIY`), Classe 300 EOS (`BNCX`), some
+> Classe 100X (`BNC1`, hardware 200) and HDL (`BPAC`). The work is under way in [#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72).
 
 ---
 
@@ -57,7 +58,7 @@ Entities also carry a `module_id` attribute. The camera and the doorbell of the 
 
 ### Real-time events
 
-The integration fires these events on the Home Assistant bus, for automations and the logbook:
+The integration fires these events on the Home Assistant bus, for automations:
 
 - `bticino_intercom_incoming_call`: someone rang the doorbell
 - `bticino_intercom_answered_elsewhere`: the call was answered on another device
@@ -65,10 +66,12 @@ The integration fires these events on the Home Assistant bus, for automations an
 - `bticino_intercom_terminated`: the call ended
 - `bticino_intercom_call`: the steps of a call, in `type`. All of them carry the call's `session_id`
   - `ring`: somebody rings. It comes once per call, with the camera entity, usually before the visitor's photo
-  - `snapshot`: the photo can be shown, in `snapshot_url` and `vignette_url`
+  - `snapshot`: the visitor's photo is there, in `snapshot_url` and `vignette_url`. `stored` says whether the cameras show it too. A ring without a photo has this step as well, with no address and `stored: false`, so whoever waits for the photo can stop
   - `end`: the call is over, for the `reason` given: `rescind` (answered on another device), `terminate`, `rejected`, `missed`, `timeout` or `new_call`
 
-The `bticino_intercom.reject_call` action ends the ringing call on every device.
+While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
+
+The `bticino_intercom.reject_call` action asks the intercom to end the ring, and fails when the request cannot be sent. A call that somebody has already answered goes on.
 
 ### While the doorbell rings
 
@@ -76,7 +79,7 @@ The intercom sends its video to one client at a time, and as soon as one takes i
 
 - Everybody gets the visitor's photo, on the doorbell sensor, in the events and on the camera.
 - The video goes to whoever answers. With the [BTicino card](https://github.com/k-the-hidden-hero/bticino_ha_extras) that is the answer button.
-- A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing.
+- A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing. When the call has no photo, it shows a picture that says "SOUND ONLY".
 - When the call was answered on one screen, the other screens say so.
 
 ### Automation Blueprints
@@ -93,6 +96,8 @@ Ready-to-use blueprints for common intercom automations. Click a button to impor
 | **Missed Call Log** | Get notified when a doorbell call goes unanswered | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fmissed_call_log.yaml) |
 
 All blueprints are in the [`blueprints/automation/`](blueprints/automation/) folder. You can also install them manually by copying the YAML file to your `config/blueprints/automation/bticino_intercom/` directory. They need version 2.0.5 or newer of the integration.
+
+Home Assistant keeps its own copy of an imported blueprint. After an update of the integration, open **Settings > Automations & Scenes > Blueprints** and choose **Re-import blueprint** from the blueprint's menu.
 
 > [!WARNING]
 > Don't save doorbell snapshots under `/config/www`: Home Assistant serves that folder without a login.
@@ -159,7 +164,7 @@ Click the button above to start the setup, or go to **Settings > Devices & Servi
 ### Manual
 
 1. Download the [latest release](https://github.com/k-the-hidden-hero/bticino_intercom/releases/latest) zip file
-2. Extract the `custom_components/bticino_intercom` folder into your Home Assistant `config/custom_components/` directory
+2. Create the folder `config/custom_components/bticino_intercom` in your Home Assistant, and extract the files of the zip into it
 3. Restart Home Assistant
 
 ---
@@ -214,7 +219,7 @@ Now your phone app and Home Assistant use separate accounts, each with their own
 BTicino Intercom <---> Netatmo Cloud <---> Home Assistant
                           |
                     +-----------+
-                    | REST API  |  Polling every 5 min (topology, status, events)
+                    | REST API  |  Polling every 5 min (status, events; topology hourly)
                     +-----------+
                     | WebSocket |  Real-time push (call events, state changes)
                     +-----------+
@@ -228,18 +233,18 @@ BTicino Intercom <---> Netatmo Cloud <---> Home Assistant
 
 The integration maintains a persistent WebSocket connection to the Netatmo push server (`wss://app-ws.netatmo.net/ws/`). This is the same mechanism used by the official Android/iOS app to receive real-time notifications.
 
-When someone rings your doorbell, the event is delivered via WebSocket in under a second. The integration processes it and immediately updates the binary sensor, fires a logbook event, and dispatches a signal for automations.
+When someone rings your doorbell, the event is delivered via WebSocket in under a second. The integration processes it and immediately updates the binary sensor and the doorbell entity, and fires its events for automations.
 
 As a fallback, the integration also polls the API every 5 minutes. If the WebSocket connection drops, it automatically reconnects with an exponential backoff strategy.
 
 Every hour the integration moves to a new connection with a fresh token, and closes the old one once the new one is ready, so no call is lost in between.
 
-A connection that died without closing, for example after a router restart, is noticed in about two minutes and opened again. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again.
+A connection that died without closing, for example after a router restart, is noticed in about two minutes and opened again. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again. The locks and the doorbell stay available, because a ring and an "open" can still get through. A command that fails says so.
 
 ### Data flow
 
 1. **Startup**: authenticates via OAuth2, fetches home topology, creates entities
-2. **Polling** (every 5 min): refreshes module status, event history, bridge diagnostics
+2. **Polling** (every 5 min): refreshes module status, event history, bridge diagnostics and the Classe 300X settings. The list of modules is read once an hour
 3. **WebSocket push**: real-time call events (ring, answer, terminate) update entities immediately
 4. **WebRTC signaling**: on-demand live video via a separate signaling WebSocket (`appws/`)
 5. **Actions**: lock/unlock and light on/off send commands via the REST API
@@ -275,7 +280,7 @@ data:
 ```
 
 > [!NOTE]
-> This service is only available when `custom_components.bticino_intercom` is set to `debug` in the logger configuration. It is protected by Home Assistant authentication.
+> This service is only available when `custom_components.bticino_intercom` is set to `debug` in the logger configuration. Only administrators can call it.
 
 ### Common issues
 
@@ -308,8 +313,7 @@ Add `https://github.com/k-the-hidden-hero/bticino_ha_extras` to HACS as a custom
 
 The companion card can restore incoming-call controls when opened during a ring.
 Each external unit's call binary sensor is the source of ringing state. Its
-`ringing` attribute contains the current call's public `session_id`, `snapshot_url`,
-and `vignette_url` when available, and is `null` when ringing stops. The card
+`ringing` attribute contains the current call's details, and is `null` when ringing stops. The card
 reads normal HA state updates, including for non-admin users; no browser clock or extra query is needed.
 Update both the integration and card, restart HA, and refresh the dashboard.
 
@@ -350,7 +354,7 @@ intercoms:
 | Chrome (Android) | Supported | Full video + audio |
 | Edge (Chromium) | Supported | Full video + audio |
 | Safari / iOS (any browser) | Not supported | All iOS browsers use WebKit. The BTicino device firmware uses Chrome-specific RTP payload types — see [Firefox investigation](docs/firefox-webrtc-investigation.md) |
-| Firefox | Not supported | Device firmware bug: hardcoded Chrome RTP payload types (PT=111/Opus, PT=109/H264) |
+| Firefox | Not supported | The device sends Chrome's RTP payload types whatever the browser asks for |
 | HA Companion (Android) | Supported | Uses system WebView (Chromium) |
 | HA Companion (iOS) | Not supported | Uses WebKit (same limitation as Safari) |
 
@@ -359,14 +363,14 @@ intercoms:
 
 ### Reporting issues
 
-When reporting a bug:
-1. Enable debug logging (see [Troubleshooting](#troubleshooting))
-2. Reproduce the issue
-3. Download the full log from **Settings > System > Logs > Download full log**
-4. Open an [issue](https://github.com/k-the-hidden-hero/bticino_intercom/issues) with:
-   - Your HA version, device model, integration version
-   - The browser you're using
-   - The full debug log attached (not pasted inline)
+When reporting a bug, open an [issue](https://github.com/k-the-hidden-hero/bticino_intercom/issues) with:
+
+1. Your HA version, device model and integration version, and the browser if it is about video
+2. The diagnostics file: **Settings > Devices & Services > BTicino Intercom > three-dot menu > Download diagnostics**. It is made to leave personal data out; a quick look before you attach it does no harm
+3. If the problem is about a call or a connection, a debug log: enable it (see [Troubleshooting](#troubleshooting)), reproduce the problem, and take the log from **Settings > System > Logs**
+
+> [!WARNING]
+> An issue is public, and a log is not cleaned. Send only the lines with `bticino` around the time of the problem, and first remove what is yours: email addresses, tokens (`access_token`, `refresh_token`), the ids and names of your home, coordinates, IP addresses and links to photos.
 
 ---
 
@@ -374,7 +378,7 @@ When reporting a bug:
 
 - Home Assistant 2026.5.0 or later (on older versions, use the v1.9.x releases)
 - A BTicino Classe 100X, 300X or 300 EOS, or a BTicino/Legrand EasyKit, connected to the Netatmo cloud
-- [pybticino](https://github.com/k-the-hidden-hero/pybticino) >= 1.10.0 (installed automatically)
+- [pybticino](https://github.com/k-the-hidden-hero/pybticino) 1.12.0 (installed automatically)
 
 ---
 

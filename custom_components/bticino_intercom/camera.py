@@ -310,14 +310,9 @@ class BticinoWebRTCCamera(_VisitorCamera):
 
     Browser compatibility:
         Chrome/Chromium: Full support (video + audio).
-        Firefox: NOT SUPPORTED. The BTicino device firmware uses hardcoded
-        Chrome-compatible RTP payload type numbers (PT=111 for Opus, PT=109
-        for H264) regardless of what is negotiated in the SDP. Firefox uses
-        different PT assignments (PT=109 for Opus, PT=126 for H264) and
-        drops packets with unrecognized PTs. This causes video to never
-        render despite ICE connecting and DTLS/SRTP completing successfully.
-        This is a device firmware limitation, not fixable from the integration
-        side. See docs/firefox-webrtc-investigation.md for full analysis.
+        Firefox: NOT SUPPORTED. The device sends Opus with Chrome's payload
+        type number (111) whatever the SDP says, and Firefox drops what it
+        did not negotiate. See docs/firefox-webrtc-investigation.md.
     """
 
     _attr_supported_features = CameraEntityFeature.STREAM

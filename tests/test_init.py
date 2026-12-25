@@ -1,6 +1,7 @@
 """Tests for BTicino integration setup and unload."""
 
 import asyncio
+import re
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
@@ -10,6 +11,7 @@ from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import async_get_integration
 from pybticino import WebsocketClient
 from pybticino.exceptions import ApiError, AuthError, PyBticinoException
 from pytest_homeassistant_custom_component.common import (
@@ -712,3 +714,10 @@ async def test_the_bridge_and_its_modules_cannot_be_deleted(
             config_entry_id=mock_setup_entry.entry_id, identifiers={(DOMAIN, module_id)}
         )
         assert not await async_remove_config_entry_device(hass, mock_setup_entry, device), module_id
+
+
+async def test_the_library_is_an_exact_version(hass: HomeAssistant) -> None:
+    """The two change together: a newer library must not reach an older integration by itself."""
+    integration = await async_get_integration(hass, DOMAIN)
+    [requirement] = [r for r in integration.requirements if r.startswith("pybticino")]
+    assert re.fullmatch(r"pybticino==\d+\.\d+\.\d+", requirement)
