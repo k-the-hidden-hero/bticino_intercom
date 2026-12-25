@@ -10,14 +10,18 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from pybticino.exceptions import PyBticinoException
 
-from .const import DOMAIN
+from .const import DOMAIN, UPDATE_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
 
-SCAN_INTERVAL = timedelta(seconds=30)
+# As often as the coordinator polls: Netatmo limits the requests of each user,
+# and a change made here is read back at once.
+SCAN_INTERVAL = timedelta(minutes=UPDATE_INTERVAL)
 
 DEFAULT_PROFESSIONAL_STUDIO_DURATION_MINUTES = 60
 
@@ -54,10 +58,13 @@ async def async_setup_entry(
             if module.type != "BNC3":
                 continue
 
-            professional_studio = await coordinator.account.async_get_professional_studio_config(
-                home_id=home.id,
-                module_id=module.id,
-            )
+            try:
+                professional_studio = await coordinator.account.async_get_professional_studio_config(
+                    home_id=home.id,
+                    module_id=module.id,
+                )
+            except PyBticinoException as err:
+                raise PlatformNotReady(f"Could not read the settings of {module.name}: {err}") from err
 
             if isinstance(professional_studio, dict) and professional_studio.get("ps_enabled") is True:
                 key = f"{home.id}_{module.id}"

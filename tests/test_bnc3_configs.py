@@ -38,9 +38,9 @@ async def test_getconfigs_is_not_called_without_a_bnc3(
 ) -> None:
     """No BNC3 means no config request at all.
 
-    The professional-studio lookup runs inside the platform's setup and is not
-    wrapped in a try/except, so on a home that has no BNC3 it must never be
-    reached — a failure there would take the whole platform setup down with it.
+    The professional-studio lookup runs inside the platform's setup, and a
+    failure there makes Home Assistant set the platform up again, so on a home
+    that has no BNC3 it must never be reached.
     """
     assert not mock_account.async_get_professional_studio_config.called
     assert not mock_account.async_get_do_not_disturb_config.called

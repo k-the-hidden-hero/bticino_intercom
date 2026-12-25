@@ -29,11 +29,13 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .const import DEFAULT_DND_DURATION_MINUTES, DND_DURATION_STORE, DOMAIN
+from .const import DEFAULT_DND_DURATION_MINUTES, DND_DURATION_STORE, DOMAIN, UPDATE_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
 
-SCAN_INTERVAL = timedelta(seconds=30)
+# As often as the coordinator polls: Netatmo limits the requests of each user,
+# and a change made here is read back at once.
+SCAN_INTERVAL = timedelta(minutes=UPDATE_INTERVAL)
 
 OPTION_RINGTONE_ON = "ringtone_on"
 OPTION_TEMPORARILY_MUTED = "temporarily_muted"

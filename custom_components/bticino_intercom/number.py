@@ -9,9 +9,11 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
+from pybticino.exceptions import PyBticinoException
 
 from .const import DEFAULT_DND_DURATION_MINUTES, DND_DURATION_STORE, DOMAIN
 
@@ -60,10 +62,13 @@ async def async_setup_entry(
                 )
             )
 
-            professional_studio = await coordinator.account.async_get_professional_studio_config(
-                home_id=home.id,
-                module_id=module.id,
-            )
+            try:
+                professional_studio = await coordinator.account.async_get_professional_studio_config(
+                    home_id=home.id,
+                    module_id=module.id,
+                )
+            except PyBticinoException as err:
+                raise PlatformNotReady(f"Could not read the settings of {module.name}: {err}") from err
 
             if isinstance(professional_studio, dict) and professional_studio.get("ps_enabled") is True:
                 key = f"{home.id}_{module.id}"

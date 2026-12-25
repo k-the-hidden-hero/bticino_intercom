@@ -7,7 +7,7 @@ device in #71). The previous "Immediate Do Not Disturb" switch wrote mode 3 and
 read only mode 3, so a temporary mute set from the app showed as off.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -19,7 +19,9 @@ from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util.dt import utcnow
+from pybticino.exceptions import ApiError
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.bticino_intercom.const import DOMAIN
 
@@ -182,3 +184,62 @@ async def test_the_old_switch_is_removed_from_the_registry(
     )
 
     assert er.async_get(hass).async_get_entity_id(SWITCH_DOMAIN, DOMAIN, OLD_SWITCH_UNIQUE_ID) is None
+
+
+STUDIO_UNIQUE_ID = f"{HOME_ID}_{BRIDGE_MAC}_professional_studio"
+STUDIO_DURATION_UNIQUE_ID = f"{HOME_ID}_{BRIDGE_MAC}_professional_studio_duration"
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_the_settings_are_read_every_five_minutes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """Every 30 seconds made 240 requests an hour, against the user's limit (#134)."""
+    mock_account.async_get_professional_studio_config.return_value = {"ps_enabled": True, "ps_mode": 0}
+    await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+    reads = (mock_account.async_get_do_not_disturb_config, mock_account.async_get_professional_studio_config)
+    for read in reads:
+        read.reset_mock()
+
+    async_fire_time_changed(hass, utcnow() + timedelta(minutes=4))
+    await hass.async_block_till_done()
+    assert [read.await_count for read in reads] == [0, 0]
+
+    async_fire_time_changed(hass, utcnow() + timedelta(minutes=5, seconds=10))
+    await hass.async_block_till_done()
+    assert [read.await_count for read in reads] == [1, 1]
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_a_cloud_error_at_startup_does_not_cost_the_entities(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """The setup is tried again, instead of leaving them out until a reload."""
+    mock_account.async_get_professional_studio_config.side_effect = ApiError(503, "Service unavailable")
+    await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+
+    mock_account.async_get_professional_studio_config.side_effect = None
+    mock_account.async_get_professional_studio_config.return_value = {"ps_enabled": True, "ps_mode": 0}
+    async_fire_time_changed(hass, utcnow() + timedelta(minutes=1))
+    await hass.async_block_till_done()
+
+    for domain, unique_id in (
+        (NUMBER_DOMAIN, DURATION_UNIQUE_ID),
+        (NUMBER_DOMAIN, STUDIO_DURATION_UNIQUE_ID),
+        (SWITCH_DOMAIN, STUDIO_UNIQUE_ID),
+    ):
+        assert hass.states.get(_entity_id(hass, domain, unique_id)) is not None
