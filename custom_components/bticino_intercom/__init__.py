@@ -38,7 +38,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
-from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
+from pybticino import AsyncAccount, AuthHandler, FcmClient, SignalingClient, WebsocketClient
 from pybticino.exceptions import PyBticinoException
 
 from .auth import async_with_reauth
@@ -112,6 +112,11 @@ async def _wait_for_websocket_listener(listener_task: asyncio.Task[None], timeou
 def _sessions_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[list[dict]]:
     """Return where the sessions open on the device are kept, for the next start to close."""
     return Store(hass, 1, f"{DOMAIN}.sessions.{entry.entry_id}")
+
+
+def _fcm_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[dict]:
+    """Return where the phone that Home Assistant is for the account is kept."""
+    return Store(hass, 1, f"{DOMAIN}.fcm.{entry.entry_id}")
 
 
 def _create_push_client(auth_handler: AuthHandler, coordinator: BticinoIntercomCoordinator) -> WebsocketClient:
@@ -278,6 +283,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if left_open:
         entry.async_create_background_task(hass, _close_sessions_left_open(), f"{DOMAIN} sessions left open")
+
+    # Some bridges send the offer of a call only to phones (#72), so Home
+    # Assistant is one more phone of the account.
+    fcm_store = _fcm_store(hass, entry)
+    fcm_client = FcmClient(
+        account,
+        "HomeAssistant",
+        coordinator._handle_websocket_message,
+        registration=await fcm_store.async_load(),
+        on_registered=lambda registration: fcm_store.async_delay_save(lambda: registration),
+    )
+
+    async def _receive_calls_as_a_phone() -> None:
+        try:
+            await async_with_reauth(hass, entry, fcm_client.run)
+        except ConfigEntryAuthFailed:
+            entry.async_start_reauth(hass)
+
+    entry.async_create_background_task(hass, _receive_calls_as_a_phone(), f"{DOMAIN} phone pushes")
 
     # Register debug service when integration logger is at DEBUG level.
     # For administrators only: a test ring starts the same automations as a
@@ -665,7 +689,17 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Clean up what is stored when an entry is permanently removed."""
+    """Clean up what is stored, here and in the cloud, when an entry is permanently removed."""
+    fcm_store = _fcm_store(hass, entry)
+    if registration := await fcm_store.async_load():
+        auth_handler = AuthHandler(
+            entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], session=async_get_clientsession(hass)
+        )
+        try:
+            await AsyncAccount(auth_handler).async_drop_push_context(registration["fcm_token"])
+        except PyBticinoException as err:
+            _LOGGER.warning("Home Assistant is still a phone of the Netatmo account: %s", err)
+    await fcm_store.async_remove()
     await _sessions_store(hass, entry).async_remove()
     token_store = Store(hass, TOKEN_STORAGE_VERSION, f"{DOMAIN}.tokens.{entry.entry_id}")
     await token_store.async_remove()
