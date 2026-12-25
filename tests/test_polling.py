@@ -211,6 +211,13 @@ async def test_the_relay_servers_are_renewed_with_the_topology(polled: BticinoIn
     await polled._async_update_data()
     assert polled.turn_servers == [{"urls": ["turn:b"]}]
 
+    turn.side_effect = [ApiError(503, "Unavailable"), [{"urls": ["turn:c"]}]]
+    freezer.tick(TOPOLOGY_REFRESH_INTERVAL)
+    await polled._async_update_data()
+    assert polled.turn_servers == [{"urls": ["turn:b"]}]
+    await polled._async_update_data()
+    assert polled.turn_servers == [{"urls": ["turn:c"]}]
+
 
 @pytest.mark.parametrize(("failed", "polls"), [(0, 1), (1, 0), (MAX_CONSECUTIVE_TRANSIENT_ERRORS, 1)])
 async def test_a_ring_during_an_outage_does_not_count_against_the_lock(
