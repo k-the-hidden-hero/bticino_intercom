@@ -735,6 +735,23 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             record_module = calling_module or device_id
             event_id = extra_params.get("session_id") or f"{now_ts}-{record_module}"
 
+            # Whether an RTC offer preceded this push decides who has already
+            # announced the ring: the offer path dispatches the signal itself,
+            # so re-sending it there would only restart the auto-off timer.
+            announced_by_rtc_offer = bool(self._active_call)
+            calling_module_id = calling_module_id or self._resolve_calling_module()
+            if (
+                calling_module_id
+                and not announced_by_rtc_offer
+                and not self._is_session_recently_closed(extra_params.get("session_id"))
+            ):
+                # No offer arrived, so this push is the only notice of the
+                # ring we will get - without this the binary_sensor and the
+                # event entity never fire at all (#67, #58). They need no
+                # picture, so they don't wait for the download below.
+                self._answered_modules.discard(calling_module_id)
+                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, True, calling_module_id)
+
             # Download images to local storage BEFORE firing events,
             # so automations/notifications have images available immediately.
             if record_history and self.history is not None and device_id:
@@ -765,18 +782,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                     "vignette_url": vignette_url,
                 }
 
-            # Whether an RTC offer preceded this push decides who has already
-            # announced the ring: the offer path dispatches the signal itself,
-            # so re-sending it there would only restart the auto-off timer.
-            announced_by_rtc_offer = bool(self._active_call)
-            calling_module_id = calling_module_id or self._resolve_calling_module()
             if calling_module_id:
-                if not announced_by_rtc_offer and not self._is_session_recently_closed(extra_params.get("session_id")):
-                    # No offer arrived, so this push is the only notice of the
-                    # ring we will get — without this the binary_sensor and the
-                    # event entity never fire at all (#67, #58).
-                    self._answered_modules.discard(calling_module_id)
-                    async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, True, calling_module_id)
                 self._fire_call_event(
                     "ring",
                     calling_module_id,
@@ -1092,6 +1098,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("WebSocket message processed, notifying listeners immediately.")
             self.async_update_listeners()
 
-            # Also request a full refresh to ensure full consistency later
+            # Also request a full refresh to ensure full consistency later. In
+            # the background: the push client hands over the next push only
+            # when this returns, and the cloud can take a minute to answer.
             _LOGGER.debug("Requesting coordinator refresh after WebSocket update.")
-            await self.async_request_refresh()
+            self.entry.async_create_background_task(
+                self.hass, self.async_request_refresh(), f"{DOMAIN} refresh after push"
+            )

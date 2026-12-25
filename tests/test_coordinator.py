@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import async_capture_events
@@ -1614,6 +1615,44 @@ class TestStatusPushWithoutRtcOffer:
 
         assert signals == []
         assert [event["module_id"] for event in events] == [DOORLOCK_ID]
+
+
+class TestPushesDoNotWaitForTheCloud:
+    """The push client hands over one push at a time, and waits for each."""
+
+    async def test_a_slow_refresh_does_not_hold_the_next_push(
+        self, hass: HomeAssistant, coordinator: BticinoIntercomCoordinator, ws_rtc_offer: dict, ws_rtc_terminate: dict
+    ) -> None:
+        """The end of the call has to get through while the cloud is still answering."""
+        cloud_answers = asyncio.Event()
+        events = async_capture_events(hass, "bticino_intercom_call")
+
+        with patch.object(coordinator, "async_request_refresh", new=AsyncMock(side_effect=cloud_answers.wait)):
+            async with asyncio.timeout(1):
+                await coordinator._handle_websocket_message(ws_rtc_offer)
+                await coordinator._handle_websocket_message(ws_rtc_terminate)
+            cloud_answers.set()
+            await hass.async_block_till_done(wait_background_tasks=True)
+
+        assert [event.data["type"] for event in events] == ["ring", "end"]
+
+    async def test_the_ring_does_not_wait_for_the_picture(
+        self, hass: HomeAssistant, coordinator: BticinoIntercomCoordinator, ws_incoming_call: dict
+    ) -> None:
+        """Without an offer this push starts the ring; only its event needs the picture."""
+        del coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+        order: list[str] = []
+        coordinator.history = MagicMock()
+        coordinator.history.async_record_call = AsyncMock(side_effect=lambda **_: order.append("picture"))
+        async_dispatcher_connect(
+            hass, SIGNAL_CALL_RECEIVED, callback(lambda state, _module_id: order.append(f"ringing {state}"))
+        )
+        hass.bus.async_listen("bticino_intercom_call", callback(lambda event: order.append(event.data["type"])))
+
+        await coordinator._process_websocket_event(ws_incoming_call)
+        await hass.async_block_till_done()
+
+        assert order == ["ringing True", "picture", "ring"]
 
 
 class TestTopologyRefresh:
