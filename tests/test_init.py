@@ -560,6 +560,33 @@ async def test_reject_call_connects_the_signaling_client_first(
     assert coordinator._active_call is None
 
 
+@pytest.mark.parametrize("next_call", [None, {"session_id": "new-session", "module_id": EXTERNAL_UNIT_ID}])
+@pytest.mark.parametrize(("step", "terminated"), [("ensure_connected", False), ("send_terminate", True)])
+async def test_reject_call_leaves_a_call_that_changed_meanwhile_alone(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+    mock_signaling_client: AsyncMock,
+    step: str,
+    terminated: bool,
+    next_call: dict | None,
+) -> None:
+    """While it connects, the call may be answered elsewhere, or a new ring may replace it."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    coordinator._active_call = {"session_id": "test-session", "module_id": EXTERNAL_UNIT_ID}
+    ends = async_capture_events(hass, "bticino_intercom_call")
+
+    def a_push_arrives(*_args, **_kwargs) -> None:
+        coordinator._active_call = next_call
+
+    getattr(mock_signaling_client, step).side_effect = a_push_arrives
+    await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
+
+    assert mock_signaling_client.send_terminate.await_count == terminated
+    assert mock_signaling_client.set_session_from_push.called is terminated
+    assert coordinator._active_call is next_call
+    assert ends == []
+
+
 @pytest.mark.parametrize("failing_step", ["ensure_connected", "resubscribe", "send_terminate"])
 async def test_reject_call_reports_a_failure_and_keeps_the_call(
     hass: HomeAssistant,

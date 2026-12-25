@@ -357,6 +357,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # may well find it closed, or idle since yesterday.
                 await sig.ensure_connected()
                 await sig.resubscribe()
+                if coord.active_call is not active_call:
+                    # Somebody answered it meanwhile, or it is over: a terminate
+                    # now would hang up on them.
+                    _LOGGER.debug("reject_call: session %s stopped ringing while connecting", session_id)
+                    return
                 # Opening a new connection forgets the sessions of the old one,
                 # and a terminate for an unknown session is not sent at all.
                 correlation_id = active_call.get("correlation_id")
@@ -367,6 +372,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     device_id=active_call.get("device_id"),
                 )
                 await sig.send_terminate(session_id=session_id)
+                if coord.active_call is not active_call:
+                    # A push has already ended it, and another call may ring now.
+                    return
             except Exception as err:
                 # The intercom is still ringing: leave the call open, so that
                 # it can be answered or rejected again.
