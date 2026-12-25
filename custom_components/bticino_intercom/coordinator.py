@@ -146,6 +146,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         self._known_modules: set[str] | None = None
         # The relays for the video, as the cloud lists them. None until read.
         self.turn_servers: list[dict[str, Any]] | None = None
+        self._turn_servers_due = True
         self._backfill_task: asyncio.Task | None = None
         # Calls not over yet, by the unit that rings; the latest is the last.
         self._active_calls: dict[str, dict[str, Any]] = {}
@@ -299,11 +300,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 # is the only sign of an outage: count the poll as failed.
                 raise ConnectionError("neither the status nor the events could be read")
 
-            if not topology_is_fresh or self.turn_servers is None:
+            if not topology_is_fresh:
+                self._turn_servers_due = True
+            if self._turn_servers_due:
                 # Their passwords expire, so they are renewed with the topology.
                 turn_servers = await self._async_read("relay servers", self.account.async_get_turn_servers())
                 if turn_servers is not None:
                     self.turn_servers = turn_servers
+                    self._turn_servers_due = False
 
             # Update modules with status data
             for module_status_update in (status or {}).get("body", {}).get("home", {}).get("modules", []):
@@ -782,6 +786,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """End a ring that was rejected from Home Assistant."""
         if session_id := call.get("session_id"):
             self._taken_sessions.append(session_id)  # The cloud may still call it missed.
+        if not any(other is call for other in self._active_calls.values()):
+            return  # Its end came as a push while the reject went out, and was told already.
         self._end_call(call, "rejected", EVENT_TYPE_TERMINATED)
         self.async_update_listeners()
 

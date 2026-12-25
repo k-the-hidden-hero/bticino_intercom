@@ -864,6 +864,28 @@ async def test_a_call_answered_while_the_reject_connects_goes_on(hass, home, ws_
     assert home.coordinator.active_call is not None
 
 
+@pytest.mark.parametrize(
+    ("push", "reason"), [("ws_rtc_terminate", "terminate"), ("ws_rtc_rescind", "rescind"), ("ws_rtc_offer", "new_call")]
+)
+async def test_a_call_that_ends_while_the_reject_goes_out_ends_once(hass, home, ws_rtc_offer, request, push, reason):
+    """The push about it can be quicker than the rest of the action."""
+    message = request.getfixturevalue(push)
+    if reason == "new_call":
+        message = _push(message, OTHER_SESSION)
+    await home.push(ws_rtc_offer)
+    events = async_capture_events(hass, EVENT_CALL)
+
+    async def meanwhile(**_kwargs):
+        await home.coordinator._handle_websocket_message(message)
+
+    home.signaling.send_terminate.side_effect = meanwhile
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert [event for event in _call_events(events) if event[0] == "end"] == [("end", SESSION_ID, reason)]
+    assert home.ringing().state == ("on" if reason == "new_call" else "off")
+
+
 async def test_reject_finds_the_ring_in_any_account(hass, home, ws_rtc_offer):
     idle = {"coordinator": Mock(ringing_call=Mock(return_value=None)), "signaling_client": Mock()}
     await home.push(ws_rtc_offer)
