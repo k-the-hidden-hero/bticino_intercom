@@ -44,10 +44,10 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 | **Event** | Doorbell ring detection (`EventDeviceClass.DOORBELL`). Fires on incoming calls. |
 | **Lock** | Control door locks (BNDL modules). Open/close with optimistic state and automatic relock timer. |
 | **Binary Sensor** | Real-time incoming call detection (BNEU external units). Auto-off after 30 seconds. |
-| **Sensor — Last Event** | Shows the last call event type (incoming, answered elsewhere, terminated) with timestamp and snapshot URLs. |
+| **Sensor — Last Event** | What happened in the last call (incoming, accepted, missed, answered elsewhere, terminated), with timestamp and snapshot URLs. |
 | **Sensor — Last Call Timestamp** | Timestamp sensor for the most recent completed call. |
-| **Sensor — Calls** | Calls among the last 20 events the cloud returns, with `answered` and `missed` attributes. It is a moving window, not a running total: it goes down as old calls drop out, and can drop to 0 for one poll when the cloud returns an empty list. To act on a ring, use the doorbell **Event** entity, which fires once per ring. |
-| **Sensor — Bridge Diagnostics** | Uptime, WiFi strength, WebSocket status, local IP, last seen, last config update. |
+| **Sensor — Calls** | Calls among the last 20 events the cloud returns, with `answered` and `missed` attributes. It is a moving window, not a running total: it goes down as old calls drop out. To act on a ring, use the doorbell **Event** entity, which fires once per ring. |
+| **Sensor — Bridge Diagnostics** | Last boot, WiFi strength, WebSocket status, local IP. |
 | **Light** | Staircase lights (BNSL modules, or BNVL on the 344742). On/off control. |
 | **Select — Do Not Disturb** | Classe 300X (BNC3) only. Ringtone mode, as in the Home + Security app: ringtone on, temporarily muted, always muted. |
 | **Number — Do Not Disturb Duration** | Classe 300X (BNC3) only. How many minutes "temporarily muted" lasts (default 60). |

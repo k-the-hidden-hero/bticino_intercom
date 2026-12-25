@@ -1,12 +1,17 @@
 """Tests for the BTicino sensor platform."""
 
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import EXT_UNIT_MODULE_ID
+from .conftest import BRIDGE_MAC, EXT_UNIT_MODULE_ID, HOME_ID
 
 
 def _get_coordinator(hass: HomeAssistant, entry: MockConfigEntry):
@@ -64,8 +69,6 @@ async def test_event_sensor_updates_on_websocket(
     event_entity = next(s for s in states if "last_event_type" in s)
 
     # Simulate a websocket call event (RTC offer format)
-    from .conftest import BRIDGE_MAC
-
     message = {
         "push_type": "BNC1-rtc",
         "extra_params": {
@@ -183,3 +186,146 @@ async def test_sensor_unavailable_on_coordinator_failure(
     if uptime_entity:
         state = hass.states.get(uptime_entity[0])
         assert state.state == "unavailable"
+
+
+def _call(call_type: str, time: int) -> dict[str, Any]:
+    """A call as the cloud lists it."""
+    return {
+        "id": f"evt_{time}",
+        "type": "outdoor",
+        "time": time,
+        "module_id": EXT_UNIT_MODULE_ID,
+        "subevents": [{"type": call_type, "time": time, "session_id": f"session_{time}"}],
+    }
+
+
+def _connection(event_type: str, time: int) -> dict[str, Any]:
+    """The bridge losing or finding the cloud, which the same list holds."""
+    return {"id": f"evt_{time}", "type": event_type, "time": time, "module_id": BRIDGE_MAC}
+
+
+async def _show(hass: HomeAssistant, entry: MockConfigEntry, **data: Any) -> None:
+    """Give the sensors new coordinator data."""
+    coordinator = _get_coordinator(hass, entry)
+    coordinator.async_set_updated_data({**coordinator.data, **data})
+    await hass.async_block_till_done()
+
+
+def _state(hass: HomeAssistant, name: str):
+    """Return the state of the sensor whose entity id holds this name."""
+    [entity_id] = [s for s in hass.states.async_entity_ids(SENSOR_DOMAIN) if name in s]
+    return hass.states.get(entity_id)
+
+
+async def test_the_last_event_is_always_a_call(hass: HomeAssistant, mock_setup_entry: MockConfigEntry) -> None:
+    """A bridge that loses the cloud must not look like a new event at the door."""
+    events = [_connection("disconnection", 300), _connection("connection", 200), _call("accepted_call", 100)]
+
+    await _show(hass, mock_setup_entry, events_history={HOME_ID: events})
+
+    assert _state(hass, "last_event_type").state == "accepted_call"
+    assert _state(hass, "last_event_type").attributes["event_id"] == "evt_100"
+    assert _state(hass, "last_call_timestamp").state == datetime.fromtimestamp(100, UTC).isoformat()
+    assert _state(hass, "calls").state == "1"
+    assert _state(hass, "calls").attributes["answered"] == 1
+
+
+@pytest.mark.parametrize(
+    ("polled_time", "expected"),
+    [(1700000400, "missed_call"), (1700000200, "accepted_call"), (1700000300, "accepted_call")],
+)
+async def test_the_last_event_is_the_newer_of_the_push_and_the_poll(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, polled_time: int, expected: str
+) -> None:
+    """A push that never arrived must not leave the previous call on show for ever."""
+    pushed = {
+        "type": "accepted_call",
+        "timestamp": datetime.fromtimestamp(1700000300, UTC),
+        "time": 1700000300,
+        "module_id": BRIDGE_MAC,
+        "session_id": "pushed",
+    }
+
+    await _show(
+        hass,
+        mock_setup_entry,
+        last_event=pushed,
+        events_history={HOME_ID: [_call("missed_call", polled_time)]},
+    )
+
+    assert _state(hass, "last_event_type").state == expected
+
+
+async def test_a_push_without_the_device_time_counts_from_its_arrival(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """RTC pushes carry no time of their own."""
+    pushed = {"type": "terminated", "timestamp": datetime.fromtimestamp(1700000300, UTC), "time": None}
+
+    await _show(hass, mock_setup_entry, last_event=pushed, events_history={HOME_ID: [_call("missed_call", 1700000200)]})
+
+    assert _state(hass, "last_event_type").state == "terminated"
+
+
+async def test_a_call_with_several_steps_shows_the_last_one(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """One call lists its ring and its outcome: the outcome is what counts."""
+    call = _call("incoming_call", 100)
+    call["subevents"].append({"type": "missed_call", "time": 130})
+
+    await _show(hass, mock_setup_entry, events_history={HOME_ID: [call]})
+
+    assert _state(hass, "last_event_type").state == "missed_call"
+    assert _state(hass, "calls").state == "1"
+    assert _state(hass, "calls").attributes == {**_state(hass, "calls").attributes, "answered": 0, "missed": 1}
+
+
+async def test_a_push_shows_its_session_and_its_pictures(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """A push carries them as plain fields, not inside a step."""
+    pushed = {
+        "type": "incoming_call",
+        "timestamp": datetime(2026, 12, 25, tzinfo=UTC),
+        "session_id": "sess_push",
+        "snapshot_url": "https://example.com/push.jpg",
+    }
+
+    await _show(hass, mock_setup_entry, last_event=pushed)
+
+    attributes = _state(hass, "last_event_type").attributes
+    assert attributes["session_id"] == "sess_push"
+    assert attributes["snapshot_url"] == "https://example.com/push.jpg"
+
+
+async def test_the_pictures_of_an_earlier_step_are_kept(hass: HomeAssistant, mock_setup_entry: MockConfigEntry) -> None:
+    """The outcome may come without pictures: those of the ring still belong to the call."""
+    call = _call("incoming_call", 100)
+    call["subevents"][0]["snapshot"] = {"url": "https://example.com/ring.jpg", "expires_at": 1700100000}
+    call["subevents"].append({"type": "missed_call", "time": 130})
+
+    await _show(hass, mock_setup_entry, events_history={HOME_ID: [call]})
+
+    for sensor in ("last_event_type", "last_call_timestamp"):
+        assert _state(hass, sensor).attributes["snapshot_url"] == "https://example.com/ring.jpg"
+
+
+async def test_the_last_boot_stays_put_between_reboots(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, freezer: FrozenDateTimeFactory
+) -> None:
+    """Now minus an uptime read minutes ago is a little different every time: that is no reboot."""
+
+    async def _read(uptime: int) -> str:
+        modules = _get_coordinator(hass, mock_setup_entry).data["modules"]
+        bridge = {**modules[BRIDGE_MAC], "uptime": uptime}
+        await _show(hass, mock_setup_entry, modules={**modules, BRIDGE_MAC: bridge})
+        return _state(hass, "last_boot").state
+
+    first = _state(hass, "last_boot").state
+
+    freezer.tick(timedelta(minutes=9))
+    assert await _read(3600 + 5 * 60) == first  # Read 4 minutes ago
+    freezer.tick(timedelta(hours=2))
+    assert await _read(3600 + 5 * 60) == first  # The cloud repeats an old reading
+    assert await _read(60) != first  # Rebooted a minute ago
