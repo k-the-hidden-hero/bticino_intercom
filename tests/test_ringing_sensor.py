@@ -56,7 +56,11 @@ async def test_calls_the_cloud_lists_do_not_ring(hass, live_ring):
     """The poll lists past calls, and a call the cloud never closed stays there."""
     coord, entity_id = live_ring
     coord.data["events_history"][coord.home_id] = [
-        {"type": "call", "module_id": EXTERNAL_UNIT_ID, "subevents": [{"session_id": "historical"}]}
+        {
+            "type": "outdoor",
+            "module_id": EXTERNAL_UNIT_ID,
+            "subevents": [{"type": "incoming_call", "session_id": "historical"}],
+        }
     ]
     coord.async_update_listeners()
     await hass.async_block_till_done()

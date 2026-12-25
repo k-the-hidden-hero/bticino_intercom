@@ -10,9 +10,8 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
@@ -178,42 +177,23 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
         self.async_on_remove(self.hass.bus.async_listen(EVENT_CALL, self._handle_call_event))
 
 
-class BticinoBridgeBusySensor(CoordinatorEntity[BticinoIntercomCoordinator], BinarySensorEntity):
+class BticinoBridgeBusySensor(BticinoEntity, BinarySensorEntity):
     """Indicates whether the intercom is busy (active call in progress)."""
 
     _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
-    _attr_has_entity_name = True
     _attr_icon = "mdi:phone-in-talk"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coordinator: BticinoIntercomCoordinator) -> None:
         """Initialize the busy sensor."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, coordinator.main_device_id)
         self._attr_unique_id = f"{coordinator.entry.entry_id}_bridge_busy"
         self._attr_name = "Bridge Busy"
         self._attr_is_on = self._get_busy_state()
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info linking to the main bridge device."""
-        device_name = (
-            f"BTicino Intercom - {self.coordinator.home_name}" if self.coordinator.home_name else "BTicino Intercom"
-        )
-        bridge_module_data = self.coordinator.data.get("modules", {}).get(self.coordinator.main_device_id)
-        model = bridge_module_data.get("type") if bridge_module_data else None
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.main_device_id)},
-            name=device_name,
-            manufacturer="BTicino",
-            model=model,
-        )
-
     def _get_busy_state(self) -> bool:
         """Get the busy state from coordinator data."""
-        if not self.coordinator.data:
-            return False
-        bridge_data = self.coordinator.data.get("modules", {}).get(self.coordinator.main_device_id, {})
-        return bool(bridge_data.get("busy", False))
+        return bool(self._module.get("busy", False))
 
     @callback
     def _handle_coordinator_update(self) -> None:

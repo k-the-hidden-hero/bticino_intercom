@@ -18,9 +18,7 @@ from homeassistant.components.camera.webrtc import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import utc_from_timestamp, utcnow
 from pybticino import AsyncAccount, PyBticinoException, SessionHandler, SignalingClient
 from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
@@ -32,6 +30,7 @@ except ImportError:  # older releases have no native two-way audio
 
 from .const import DOMAIN, IMAGE_CACHE_SECONDS, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
+from .entity import BticinoEntity
 from .utils import format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,11 +122,10 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class BticinoBaseEventCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera):
+class BticinoBaseEventCamera(BticinoEntity, Camera):
     """Base class for cameras showing the latest event image."""
 
     _attr_entity_registry_enabled_default = True  # Changed to True
-    _attr_has_entity_name = True
     _attr_supported_features = CameraEntityFeature(0)  # No streaming, no controls
     _unrecorded_attributes = frozenset({"image_url", "expires_at_iso", "event_time_iso"})
 
@@ -137,8 +135,8 @@ class BticinoBaseEventCamera(CoordinatorEntity[BticinoIntercomCoordinator], Came
         image_type: str,  # 'snapshot' or 'vignette'
     ) -> None:
         """Initialize the base event camera."""
-        super().__init__(coordinator)
-        Camera.__init__(self)  # Initialize base Camera class
+        super().__init__(coordinator, coordinator.main_device_id)
+        Camera.__init__(self)
         self._image_type = image_type
         self._attr_unique_id = f"{coordinator.entry.entry_id}_last_{image_type}"
         # Set name in subclasses
@@ -149,25 +147,6 @@ class BticinoBaseEventCamera(CoordinatorEntity[BticinoIntercomCoordinator], Came
         self._cached_image_time: datetime | None = None
         self._last_event_module_name: str | None = None
         self._update_state()  # Initial update
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info linking to the main bridge device."""
-        if not self.coordinator.main_device_id:
-            return DeviceInfo(identifiers={(DOMAIN, self.coordinator.entry.entry_id)})
-        device_name = (
-            f"BTicino Intercom - {self.coordinator.home_name}" if self.coordinator.home_name else "BTicino Intercom"
-        )
-        # Extract bridge module data to potentially get model info
-        bridge_module_data = self.coordinator.data.get("modules", {}).get(self.coordinator.main_device_id)
-        model = bridge_module_data.get("type") if bridge_module_data else None
-
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.main_device_id)},
-            name=device_name,  # Use dynamic name
-            manufacturer="BTicino",
-            model=model,  # Add model if available
-        )
 
     @property
     def available(self) -> bool:
@@ -317,7 +296,7 @@ class BticinoSnapshotCamera(BticinoBaseEventCamera):
         super().__init__(coordinator, image_type="snapshot")
 
 
-class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera):
+class BticinoWebRTCCamera(BticinoEntity, Camera):
     """BTicino WebRTC camera for live video from the intercom.
 
     Uses HA's native async WebRTC support. When the frontend requests a stream,
@@ -339,7 +318,6 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         side. See docs/firefox-webrtc-investigation.md for full analysis.
     """
 
-    _attr_has_entity_name = True
     _attr_supported_features = CameraEntityFeature.STREAM
     _attr_entity_registry_enabled_default = True
     if CameraEntityCapabilities is not None:
@@ -359,11 +337,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         module_name: str,
     ) -> None:
         """Initialize the WebRTC camera."""
-        super().__init__(coordinator)
+        super().__init__(coordinator, module_id)
         Camera.__init__(self)
         self._account = account
         self._signaling = signaling_client
-        self._module_id = module_id
         self._attr_unique_id = f"{coordinator.entry.entry_id}_webrtc_{module_id}"
         self._attr_name = module_name
         self._turn_servers: list[RTCIceServer] = []
@@ -374,21 +351,6 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._terminates: set[asyncio.Task] = set()
         self._poster_event_id: str | None = None
         self._poster_bytes: bytes | None = None
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device info linking to the main bridge device."""
-        device_name = (
-            f"BTicino Intercom - {self.coordinator.home_name}" if self.coordinator.home_name else "BTicino Intercom"
-        )
-        bridge_data = self.coordinator.data.get("modules", {}).get(self.coordinator.main_device_id)
-        model = bridge_data.get("type") if bridge_data else None
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.main_device_id)},
-            name=device_name,
-            manufacturer="BTicino",
-            model=model,
-        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

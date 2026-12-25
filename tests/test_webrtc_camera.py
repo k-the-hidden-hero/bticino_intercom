@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.bticino_intercom.camera import BticinoCallHomeCamera, BticinoWebRTCCamera
 from custom_components.bticino_intercom.const import DOMAIN
 from custom_components.bticino_intercom.history import EventHistoryStore
 
@@ -16,16 +17,12 @@ from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_2_ID, session_handler, set_call
 
 
 def _get_all_webrtc_cameras(hass, mock_setup_entry):
-    """Helper to retrieve the external-unit WebRTC cameras (excluding Call Home).
-
-    Call Home is a WebRTC camera too — it dials the bridge's own module id — so
-    it has to be filtered out by unique_id, not by a missing module_id.
-    """
+    """Return the cameras of the external units, without Call Home."""
     entity_comp = hass.data["entity_components"]["camera"]
     return [
         e
         for e in entity_comp.entities
-        if getattr(e, "_module_id", None) is not None and not str(e.unique_id).endswith("_call_home")
+        if isinstance(e, BticinoWebRTCCamera) and not isinstance(e, BticinoCallHomeCamera)
     ]
 
 
