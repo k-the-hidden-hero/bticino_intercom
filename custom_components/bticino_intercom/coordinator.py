@@ -34,14 +34,13 @@ from .const import (
     EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
     EVENT_TYPE_TERMINATED,
-    HISTORY_DEFAULT_RETENTION_DAYS,
-    OPT_HISTORY_RETENTION_DAYS,
+    HISTORY_IMAGE_RETRY_SECONDS,
     SIGNAL_CALL_RECEIVED,
     STATUS_PUSH_DEDUP_WINDOW,
     SUBTYPE_EXTERNAL_UNIT,
     UPDATE_INTERVAL,
 )
-from .history import EventHistoryStore
+from .history import EventHistoryStore, get_history_options, has_snapshot
 from .utils import get_module_subtype
 
 # After this many consecutive transient API failures, raise UpdateFailed
@@ -321,6 +320,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             try:
                 await self._backfill_history(events_history_data[self.home_id], modules_data)
+                if self.history is not None:
+                    _, retention_days, max_events = get_history_options(self.entry.options)
+                    await self.history.async_apply_retention(retention_days=retention_days, max_events=max_events)
             except Exception:
                 # History is a convenience; never let it fail the poll.
                 _LOGGER.exception("Failed to backfill call history from polled events")
@@ -898,12 +900,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         sensor (from polling) while the cameras keep serving the previous
         call's image. Polled call events carry the same ``session_id`` the
         push path keys records on, so calls that did arrive by push are
-        skipped rather than duplicated.
+        skipped rather than duplicated, unless their record misses something:
+        how the call ended, or the picture when its download failed.
         """
         if self.history is None:
             return
-        retention_days = self.entry.options.get(OPT_HISTORY_RETENTION_DAYS, HISTORY_DEFAULT_RETENTION_DAYS)
-        cutoff = datetime.now(UTC).timestamp() - float(retention_days) * 86400
+        _, retention_days, max_events = get_history_options(self.entry.options)
+        now_ts = datetime.now(UTC).timestamp()
+        cutoff = now_ts - retention_days * 86400
+        stored = self.history.list_events(limit=max_events)
+        if len(stored) == max_events:
+            # A full history keeps the newest calls: an older one would be
+            # downloaded only to be purged, at every poll.
+            cutoff = max(cutoff, stored[-1].get("timestamp") or 0)
         for event in events:
             module_id = event.get("module_id")
             for sub in event.get("subevents") or []:
@@ -913,16 +922,27 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 timestamp = event.get("time") or sub.get("time")
                 if not session_id or not module_id or not timestamp or timestamp < cutoff:
                     continue
-                if self.history.get_event(session_id) is not None:
+                snapshot_url = (sub.get("snapshot") or {}).get("url")
+                record = self.history.get_event(session_id)
+                outcome_known = (
+                    record is not None
+                    and record.get("ended_at") is not None
+                    and (record.get("answered") or sub["type"] == EVENT_TYPE_MISSED_CALL)
+                )
+                if outcome_known and (
+                    not snapshot_url or has_snapshot(record) or now_ts - timestamp >= HISTORY_IMAGE_RETRY_SECONDS
+                ):
                     continue
                 await self.history.async_record_call(
                     event_id=session_id,
                     module_id=module_id,
                     module_name=modules.get(module_id, {}).get("name", module_id),
-                    snapshot_url=(sub.get("snapshot") or {}).get("url"),
+                    snapshot_url=snapshot_url,
                     vignette_url=(sub.get("vignette") or {}).get("url"),
                     event_timestamp=int(timestamp),
                 )
+                if outcome_known:
+                    continue
                 await self.history.async_close_call(
                     event_id=session_id,
                     event_type=(
@@ -932,7 +952,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                     ),
                     ended_at=int(sub.get("time") or timestamp),
                 )
-                _LOGGER.info("Backfilled call %s from polled events (push not received)", session_id)
+                _LOGGER.info("Backfilled call %s from polled events", session_id)
 
     def _end_call_session(self, module_id: str, reason: str) -> None:
         """Close an active call session and cancel its watchdog."""

@@ -55,6 +55,14 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
+def has_snapshot(event: dict[str, Any]) -> bool:
+    """Whether the visitor's picture was stored, rather than the SOUND ONLY placeholder.
+
+    Pictures are saved as ``.jpg``; only the placeholder is a ``.png``.
+    """
+    return bool(event.get("snapshot_file")) and not event["snapshot_file"].endswith(".png")
+
+
 class EventHistoryStore:
     """Persist doorbell events with their associated images."""
 
@@ -162,7 +170,8 @@ class EventHistoryStore:
         """Record an incoming call and download its images (if provided).
 
         If an event with the same ``event_id`` already exists, it is updated
-        in place (new URLs replace missing ones) rather than duplicated.
+        in place (new URLs replace missing ones, and the SOUND ONLY
+        placeholder) rather than duplicated.
         """
         async with self._lock:
             record = next((e for e in self._events if e.get("event_id") == event_id), None)
@@ -193,11 +202,15 @@ class EventHistoryStore:
 
             urls = {"snapshot": snapshot_url, "vignette": vignette_url}
             for kind, url in urls.items():
-                if not url or record.get(f"{kind}_file"):
+                current = record.get(f"{kind}_file")
+                is_placeholder = kind == "snapshot" and current and not has_snapshot(record)
+                if not url or (current and not is_placeholder):
                     continue
                 stored = await self._download_image(module_id, event_id, kind, url)
                 if stored:
                     record[f"{kind}_file"] = stored
+                    if is_placeholder:
+                        await self.hass.async_add_executor_job(self._unlink_many, [self._root / current])
 
             # Note: SOUND ONLY placeholder generation is deferred to
             # async_close_call. The RTC offer handler records the call before
@@ -223,15 +236,20 @@ class EventHistoryStore:
         event_type: str,
         ended_at: int | None = None,
     ) -> None:
-        """Mark an existing event as closed (terminated / answered_elsewhere)."""
+        """Mark an existing event as closed (terminated / answered_elsewhere).
+
+        An answered call is closed twice: when somebody picks up, and when the
+        conversation ends. The second time only tells when it ended.
+        """
         async with self._lock:
             record = next((e for e in self._events if e.get("event_id") == event_id), None)
             if record is None:
                 _LOGGER.debug("async_close_call: no record for event_id=%s", event_id)
                 return
-            record["event_type"] = event_type
             record["ended_at"] = ended_at or _now_ts()
-            record["answered"] = event_type == "answered_elsewhere"
+            if not record.get("answered"):
+                record["event_type"] = event_type
+                record["answered"] = event_type == "answered_elsewhere"
 
             # Voice-only calls (or any call where the snapshot push never
             # arrived) get a SOUND ONLY placeholder at close time. We defer

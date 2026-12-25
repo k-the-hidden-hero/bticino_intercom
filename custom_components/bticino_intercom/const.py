@@ -105,6 +105,8 @@ HISTORY_DEFAULT_RETENTION_DAYS = 30
 HISTORY_DEFAULT_MAX_EVENTS = 500
 HISTORY_MAX_RETENTION_DAYS = 365
 HISTORY_MAX_MAX_EVENTS = 5000
+# How long a call without its picture keeps being tried again, at every poll
+HISTORY_IMAGE_RETRY_SECONDS = 3600
 
 # Option keys (kept as plain strings to avoid breaking existing entries)
 OPT_HISTORY_ENABLED = "history_enabled"

@@ -680,11 +680,76 @@ class TestBackfillHistory:
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
         """A call the push already recorded is not recorded twice."""
-        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.get_event.return_value = self._record()
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
 
         history.async_record_call.assert_not_awaited()
         history.async_close_call.assert_not_awaited()
+
+    @staticmethod
+    def _record(**changes) -> dict:
+        """Return a complete record of the polled call, with some fields changed."""
+        return {
+            "event_id": SESSION_ID,
+            "ended_at": 1,
+            "answered": True,
+            "snapshot_file": "mod/call_snapshot.jpg",
+            **changes,
+        }
+
+    @pytest.mark.parametrize(
+        ("record", "subtype", "closed_as"),
+        [
+            # rejected or timed out here, and the terminate was dropped as a copy
+            ({"ended_at": None, "answered": None}, EVENT_TYPE_MISSED_CALL, EVENT_TYPE_TERMINATED),
+            ({"ended_at": None, "answered": None}, EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE),
+            # an answered call that older versions stored as missed
+            ({"answered": False}, EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE),
+        ],
+    )
+    async def test_completes_a_record_without_its_outcome(
+        self, coordinator, history: MagicMock, record: dict, subtype: str, closed_as: str
+    ) -> None:
+        """The cloud knows how the call ended even when no push told us."""
+        history.get_event.return_value = self._record(**record)
+        await coordinator._backfill_history([_polled_call(subtype)], {})
+
+        assert history.async_close_call.await_args.kwargs["event_type"] == closed_as
+
+    @pytest.mark.parametrize("snapshot_file", [None, "mod/call_snapshot.png"])
+    async def test_tries_a_missing_picture_again(self, coordinator, history: MagicMock, snapshot_file) -> None:
+        """A failed download is repeated while the call is recent, and changes nothing else."""
+        history.get_event.return_value = self._record(snapshot_file=snapshot_file)
+
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL, age=timedelta(hours=2))], {})
+        history.async_record_call.assert_not_awaited()
+
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
+        history.async_record_call.assert_awaited_once()
+        history.async_close_call.assert_not_awaited()
+
+    async def test_a_full_history_is_not_refilled_with_older_calls(self, coordinator, history: MagicMock) -> None:
+        """They would be downloaded and purged again at every poll."""
+        hass = coordinator.hass
+        hass.config_entries.async_update_entry(coordinator.entry, options={"history_max_events": 1})
+        newest = int(datetime.now(UTC).timestamp())
+        history.list_events.return_value = [{"timestamp": newest}]
+
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
+
+        history.async_record_call.assert_not_awaited()
+
+    async def test_every_poll_applies_the_limits(self, coordinator, history: MagicMock, mock_modules_data) -> None:
+        """Pictures must not outlive the retention period while Home Assistant keeps running."""
+        _arm_topology(coordinator, mock_modules_data)
+        history.async_apply_retention = AsyncMock()
+        coordinator.hass.config_entries.async_update_entry(
+            coordinator.entry, options={"history_retention_days": 7, "history_max_events": 5}
+        )
+
+        await coordinator._async_update_data()
+
+        history.async_apply_retention.assert_awaited_once_with(retention_days=7, max_events=5)
 
     async def test_skips_in_progress_and_non_call_events(
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock

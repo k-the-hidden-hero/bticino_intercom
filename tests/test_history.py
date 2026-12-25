@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.core import HomeAssistant
 
-from custom_components.bticino_intercom.history import EventHistoryStore
+from custom_components.bticino_intercom.history import EventHistoryStore, has_snapshot
 
 
 class _FakeResponse:
@@ -448,3 +448,60 @@ async def test_record_call_keeps_events_newest_first_by_timestamp(
             )
 
     assert [e["event_id"] for e in store.list_events()] == ["pushed-new", "pushed-mid", "backfilled-old"]
+
+
+@pytest.fixture
+async def store(hass: HomeAssistant, patch_session: _FakeSession, tmp_path):
+    """A loaded, empty store that writes its images under tmp_path."""
+    with patch.object(hass.config, "path", side_effect=lambda *parts: str(tmp_path.joinpath(*parts))):
+        store = EventHistoryStore(hass, "entry_shared")
+        await store.async_load()
+        yield store
+
+
+async def _record(store: EventHistoryStore, snapshot_url: str | None = None) -> None:
+    await store.async_record_call(
+        event_id="call", module_id="mod", module_name="Mod", snapshot_url=snapshot_url, vignette_url=None
+    )
+
+
+async def test_the_end_of_a_conversation_keeps_the_call_answered(store: EventHistoryStore) -> None:
+    """Picking up closes the record, and hanging up closes it again."""
+    await _record(store)
+    await store.async_close_call(event_id="call", event_type="answered_elsewhere", ended_at=100)
+    await store.async_close_call(event_id="call", event_type="terminated", ended_at=160)
+
+    event = store.get_event("call")
+    assert event["answered"] is True
+    assert event["event_type"] == "answered_elsewhere"
+    assert event["ended_at"] == 160
+
+
+async def test_a_missed_call_can_still_turn_out_answered(store: EventHistoryStore) -> None:
+    """The pushes of one call come in any order."""
+    await _record(store)
+    await store.async_close_call(event_id="call", event_type="terminated")
+    await store.async_close_call(event_id="call", event_type="answered_elsewhere")
+
+    assert store.get_event("call")["answered"] is True
+
+
+async def test_a_late_picture_replaces_the_placeholder(store: EventHistoryStore, patch_session: _FakeSession) -> None:
+    """The first download failed, so the call was closed with SOUND ONLY."""
+    await _record(store, "https://example.com/not-there-yet.jpg")
+    await store.async_close_call(event_id="call", event_type="terminated")
+    placeholder = store.resolve_image_path("call", "snapshot")
+    assert placeholder.exists()
+    assert not has_snapshot(store.get_event("call"))
+
+    await _record(store, "https://example.com/not-there-yet.jpg")
+    assert store.resolve_image_path("call", "snapshot") == placeholder
+
+    await _record(store, "https://example.com/snap.jpg")
+    assert store.resolve_image_path("call", "snapshot").read_bytes() == b"SNAPSHOT"
+    assert has_snapshot(store.get_event("call"))
+    assert not placeholder.exists()
+
+    patch_session.calls.clear()
+    await _record(store, "https://example.com/snap.jpg")
+    assert patch_session.calls == []
