@@ -1015,8 +1015,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         sensor (from polling) while the cameras keep serving the previous
         call's image. Polled call events carry the same ``session_id`` the
         push path keys records on, so a call that did arrive by push is not
-        recorded twice: it only gets the photo that could not be downloaded
-        then. Calls beyond the history's limits are left out, or each poll
+        recorded twice: it only gets what it lacks, the photo that could not be
+        downloaded then or how it ended. Calls beyond the history's limits are left out, or each poll
         would bring back what the retention deleted.
         """
         if self.history is None:
@@ -1042,12 +1042,19 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
     async def _backfill_call(
         self, event: dict[str, Any], last_step: dict[str, Any], timestamp: int, modules: dict[str, Any]
     ) -> None:
-        """Record one polled call, or give a recorded one the photo it lacks."""
+        """Record one polled call, or give a recorded one what it lacks."""
         session_id = last_step["session_id"]
         # The pictures may be on the ring, and not on the step that ended it.
         photo = {f"{kind}_url": _find_picture(event["subevents"], session_id, kind) for kind in IMAGE_KINDS}
-        known = self.history.get_event(session_id) is not None
-        if known and (self.history.has_photo(session_id) or not photo["snapshot_url"]):
+        record = self.history.get_event(session_id)
+        # A restart during a call loses its end. One that is open, or that ended
+        # a moment ago, is closed by the pushes.
+        ended = record is not None and (
+            record.get("ended_at") is not None
+            or self.is_open(session_id)
+            or self._is_session_recently_closed(session_id)
+        )
+        if ended and (self.history.has_photo(session_id) or not photo["snapshot_url"]):
             return
         module_id = event["module_id"]
         await self.history.async_record_call(
@@ -1057,7 +1064,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             event_timestamp=timestamp,
             **photo,
         )
-        if known:
+        if ended:
             return
         answered = last_step["type"] == EVENT_TYPE_ACCEPTED_CALL
         await self.history.async_close_call(

@@ -568,7 +568,7 @@ class TestBackfillHistory:
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
         """A call the push already recorded is not recorded twice."""
-        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
 
         history.async_record_call.assert_not_awaited()
@@ -598,17 +598,39 @@ class TestBackfillHistory:
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
         """Its download failed when the push came. How the call went is known already."""
-        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
         history.has_photo.return_value = False
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL)], {})
 
         assert history.async_record_call.await_args.kwargs["snapshot_url"] == "https://example.com/snap.jpg"
         history.async_close_call.assert_not_awaited()
 
+    async def test_a_call_cut_off_by_a_restart_gets_its_outcome(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock
+    ) -> None:
+        """Nobody was there to see how it ended, and the cloud knows."""
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": None}
+        event = _polled_call(EVENT_TYPE_ACCEPTED_CALL)
+        await coordinator._backfill_history([event], {})
+
+        history.async_close_call.assert_awaited_once_with(
+            event_id=SESSION_ID, event_type=EVENT_TYPE_ANSWERED_ELSEWHERE, ended_at=event["time"] + 4
+        )
+
+    async def test_a_call_still_going_on_is_not_closed_by_a_poll(
+        self, coordinator: BticinoIntercomCoordinator, history: MagicMock, ws_rtc_offer: dict
+    ) -> None:
+        await coordinator._process_websocket_event(ws_rtc_offer)
+        history.async_close_call.reset_mock()
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": None}
+        await coordinator._backfill_history([_polled_call(EVENT_TYPE_ACCEPTED_CALL)], {})
+
+        history.async_close_call.assert_not_awaited()
+
     async def test_an_expired_photo_is_not_asked_for(
         self, coordinator: BticinoIntercomCoordinator, history: MagicMock
     ) -> None:
-        history.get_event.return_value = {"event_id": SESSION_ID}
+        history.get_event.return_value = {"event_id": SESSION_ID, "ended_at": 1}
         history.has_photo.return_value = False
         await coordinator._backfill_history([_polled_call(EVENT_TYPE_MISSED_CALL, age=timedelta(days=2))], {})
 
