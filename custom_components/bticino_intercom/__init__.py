@@ -373,7 +373,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 await sig.send_terminate(session_id=session_id)
                 if coord.active_call is not active_call:
-                    # A push has already ended it, and another call may ring now.
+                    # It is over, and another call may ring now: the device's own
+                    # terminate for this one must not end that call.
+                    coord._mark_session_closed(session_id)
                     return
             except Exception as err:
                 # The intercom is still ringing: leave the call open, so that

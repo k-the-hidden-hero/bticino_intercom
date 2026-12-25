@@ -585,6 +585,8 @@ async def test_reject_call_leaves_a_call_that_changed_meanwhile_alone(
     assert mock_signaling_client.set_session_from_push.called is terminated
     assert coordinator._active_call is next_call
     assert ends == []
+    # The device's own terminate for it may still be on its way
+    assert coordinator._is_session_recently_closed("test-session") is terminated
 
 
 @pytest.mark.parametrize("failing_step", ["ensure_connected", "resubscribe", "send_terminate"])
