@@ -22,6 +22,16 @@
         "data": {
           "home_id": "Ev"
         }
+      },
+      "init_options": {
+        "title": "BTicino Seçenekleri",
+        "description": "Bunları daha sonra entegrasyonun seçeneklerinden değiştirebilirsiniz.",
+        "data": {
+          "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanya kurulum yöntemi)",
+          "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
+          "history_retention_days": "Çağrıların saklanacağı gün sayısı",
+          "history_max_events": "Saklanacak en fazla çağrı sayısı"
+        }
       }
     },
     "error": {
@@ -43,37 +53,13 @@
         "data": {
           "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanya kurulum yöntemi)",
           "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
-          "history_retention_days": "Saklama süresi",
-          "history_max_events": "Saklanacak en fazla olay sayısı"
+          "history_retention_days": "Çağrıların saklanacağı gün sayısı",
+          "history_max_events": "Saklanacak en fazla çağrı sayısı"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Bağlanılamadı, lütfen daha sonra tekrar deneyin."
-    },
-    "error": {
-      "cannot_connect": "Bağlanılamadı, lütfen daha sonra tekrar deneyin."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Dış kapı"
-      },
-      "internal_door": {
-        "name": "İç kapı"
-      }
-    },
-    "binary_sensor": {
-      "call": {
-        "name": "Çağrı"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Son olay"
-      }
-    },
     "select": {
       "do_not_disturb": {
         "name": "Rahatsız etmeyin",
@@ -83,6 +69,14 @@
           "always_muted": "Her zaman sessiz"
         }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "İnterkom, {name} aygıtının hangi köprüye bağlı olduğunu bildirmedi, bu yüzden komut gönderilemiyor."
+    },
+    "command_failed": {
+      "message": "{name}: interkom komutu yerine getirmedi. {error}"
     }
   }
 }

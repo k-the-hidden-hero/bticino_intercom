@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 from contextlib import suppress
+from datetime import datetime, timedelta
 
 import voluptuous as vol
 import websockets  # Import websockets for exception handling
@@ -37,6 +38,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
 from pybticino.exceptions import ApiError, AuthError, PyBticinoException
@@ -224,10 +226,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if history_enabled:
         history_store = EventHistoryStore(hass, entry.entry_id)
         await history_store.async_load()
-        await history_store.async_apply_retention(
-            retention_days=retention_days,
-            max_events=max_events,
-        )
+
+        async def _apply_retention(_now: datetime | None = None) -> None:
+            await history_store.async_apply_retention(retention_days=retention_days, max_events=max_events)
+
+        await _apply_retention()
+        entry.async_on_unload(async_track_time_interval(hass, _apply_retention, timedelta(days=1)))
         coordinator.history = history_store
 
     # Store everything in hass.data

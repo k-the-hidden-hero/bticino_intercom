@@ -1048,8 +1048,8 @@ class TestTransientErrorTracking:
 
 class TestEmptyTopology:
     """An empty topology from the cloud must never be reported as success:
-    returning empty data lets platform setup run with zero modules and
-    cleanup_orphaned_entities then permanently deletes registered entities."""
+    returning empty data lets platform setup run with zero modules, and the
+    user is left with no entities until the next reload."""
 
     async def test_empty_homes_without_previous_data_raises(self, coordinator: BticinoIntercomCoordinator) -> None:
         """At first refresh (no previous data), empty homes must raise UpdateFailed."""

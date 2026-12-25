@@ -3,12 +3,34 @@
     "step": {
       "user": {
         "title": "Учетные данные аккаунта BTicino",
-        "description": "Введите учетные данные вашего аккаунта Netatmo/BTicino и ключи API.",
+        "description": "Введите учетные данные вашего аккаунта Netatmo/BTicino.",
         "data": {
           "username": "Имя пользователя (Email)",
-          "password": "Пароль",
-          "client_id": "ID клиента (Ключ API)",
-          "client_secret": "Секретный ключ"
+          "password": "Пароль"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Повторный вход в BTicino",
+        "description": "Срок действия учетных данных {username} истёк. Введите пароль.",
+        "data": {
+          "password": "Пароль"
+        }
+      },
+      "select_home": {
+        "title": "Выбор дома BTicino",
+        "description": "В вашем аккаунте найдено несколько домов. Выберите дом, который хотите добавить.",
+        "data": {
+          "home_id": "Дом"
+        }
+      },
+      "init_options": {
+        "title": "Параметры BTicino",
+        "description": "Позже это можно изменить в параметрах интеграции.",
+        "data": {
+          "light_as_lock": "Использовать реле освещения как замок (альтернативная настройка)",
+          "history_enabled": "Сохранять историю вызовов (снимки и миниатюры на диске)",
+          "history_retention_days": "Сколько дней хранить вызовы",
+          "history_max_events": "Максимальное количество сохранённых вызовов"
         }
       }
     },
@@ -18,39 +40,43 @@
       "unknown": "Произошла неизвестная ошибка."
     },
     "abort": {
-      "already_configured": "Аккаунт уже настроен."
+      "already_configured": "Аккаунт уже настроен.",
+      "no_homes_found": "В этом аккаунте BTicino не найдено ни одного дома.",
+      "reauth_successful": "Повторный вход выполнен"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Параметры освещения BTicino",
-        "description": "Настройка поведения освещения BTicino",
+        "title": "Параметры BTicino",
+        "description": "Настройте работу интеграции BTicino",
         "data": {
-          "light_as_lock": "Использовать реле освещения как замок (альтернативная настройка)"
+          "light_as_lock": "Использовать реле освещения как замок (альтернативная настройка)",
+          "history_enabled": "Сохранять историю вызовов (снимки и миниатюры на диске)",
+          "history_retention_days": "Сколько дней хранить вызовы",
+          "history_max_events": "Максимальное количество сохранённых вызовов"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Невозможно подключиться, попробуйте позже."
-    },
-    "error": {
-      "cannot_connect": "Невозможно подключиться, попробуйте позже."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Внешняя дверь"
-      },
-      "internal_door": {
-         "name": "Внутренняя дверь"
+    "select": {
+      "do_not_disturb": {
+        "name": "Не беспокоить",
+        "state": {
+          "ringtone_on": "Звонок включён",
+          "temporarily_muted": "Временно без звука",
+          "always_muted": "Всегда без звука"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "Домофон не сообщил, к какому мосту подключено устройство {name}, поэтому отправить команду нельзя."
     },
-     "binary_sensor": {
-       "call": {
-         "name": "Звонок"
-       }
-     }
+    "command_failed": {
+      "message": "{name}: домофон не выполнил команду. {error}"
+    }
   }
 }

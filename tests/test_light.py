@@ -2,9 +2,11 @@
 
 from unittest.mock import AsyncMock
 
+import pytest
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -109,26 +111,39 @@ async def test_light_turn_off(
     )
 
 
-async def test_light_turn_on_api_error_reverts(
+@pytest.mark.parametrize("service", ["turn_on", "turn_off"])
+async def test_a_failed_command_is_reported_and_the_state_put_back(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+    mock_account: AsyncMock,
+    service: str,
+) -> None:
+    """The service call fails and the light shows what it showed before."""
+    entity_id = hass.states.async_entity_ids(LIGHT_DOMAIN)[0]
+    mock_account.async_set_module_state.side_effect = ApiError(500, "Network error")
+
+    with pytest.raises(HomeAssistantError) as error:
+        await hass.services.async_call(LIGHT_DOMAIN, service, {ATTR_ENTITY_ID: entity_id}, blocking=True)
+
+    assert error.value.translation_domain == DOMAIN
+    assert error.value.translation_key == "command_failed"
+    assert hass.states.get(entity_id).state == STATE_OFF
+
+
+async def test_a_light_without_a_bridge_reports_it(
     hass: HomeAssistant,
     mock_setup_entry: MockConfigEntry,
     mock_account: AsyncMock,
 ) -> None:
-    """Test that turn_on reverts to off on API error."""
+    """The command names its bridge, so without one there is nothing to send."""
     entity_id = hass.states.async_entity_ids(LIGHT_DOMAIN)[0]
+    hass.data["entity_components"][LIGHT_DOMAIN].get_entity(entity_id)._bridge_id = None
 
-    mock_account.async_set_module_state.side_effect = ApiError(500, "Network error")
+    with pytest.raises(HomeAssistantError) as error:
+        await hass.services.async_call(LIGHT_DOMAIN, "turn_on", {ATTR_ENTITY_ID: entity_id}, blocking=True)
 
-    await hass.services.async_call(
-        LIGHT_DOMAIN,
-        "turn_on",
-        {ATTR_ENTITY_ID: entity_id},
-        blocking=True,
-    )
-    await hass.async_block_till_done()
-
-    state = hass.states.get(entity_id)
-    assert state.state == STATE_OFF
+    assert error.value.translation_key == "bridge_not_found"
+    mock_account.async_set_module_state.assert_not_called()
 
 
 async def test_light_extra_attributes(
@@ -140,6 +155,8 @@ async def test_light_extra_attributes(
     state = hass.states.get(entity_id)
 
     assert state.attributes.get("reachable") is True
+    # It was the bridge's boot time, not the last use of the light.
+    assert "last_used" not in state.attributes
 
 
 async def test_light_coordinator_update(

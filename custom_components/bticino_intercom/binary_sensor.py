@@ -23,7 +23,7 @@ from .const import (
 )
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
-from .utils import cleanup_orphaned_entities, get_module_subtype
+from .utils import get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,7 +59,6 @@ async def async_setup_entry(
     if not entities:
         _LOGGER.debug("No BTicino binary sensor modules found")
 
-    cleanup_orphaned_entities(hass, entry.entry_id, "binary_sensor", entities)
     async_add_entities(entities)
 
 

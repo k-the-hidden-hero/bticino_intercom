@@ -44,10 +44,10 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 | **Event** | Doorbell ring detection (`EventDeviceClass.DOORBELL`). Fires on incoming calls. |
 | **Lock** | Control door locks (BNDL modules). Open/close with optimistic state and automatic relock timer. |
 | **Binary Sensor** | Real-time incoming call detection (BNEU external units). Auto-off after 30 seconds. |
-| **Sensor — Last Event** | Shows the last call event type (incoming, answered elsewhere, terminated) with timestamp and snapshot URLs. |
+| **Sensor — Last Event** | What happened in the last call (incoming, accepted, missed, answered elsewhere, terminated), with timestamp and snapshot URLs. |
 | **Sensor — Last Call Timestamp** | Timestamp sensor for the most recent completed call. |
-| **Sensor — Calls** | Calls among the last 20 events the cloud returns, with `answered` and `missed` attributes. It is a moving window, not a running total: it goes down as old calls drop out, and can drop to 0 for one poll when the cloud returns an empty list. To act on a ring, use the doorbell **Event** entity, which fires once per ring. |
-| **Sensor — Bridge Diagnostics** | Uptime, WiFi strength, WebSocket status, local IP, last seen, last config update. |
+| **Sensor — Calls** | Calls among the last 20 events the cloud returns, with `answered` and `missed` attributes. It is a moving window, not a running total: it goes down as old calls drop out. To act on a ring, use the doorbell **Event** entity, which fires once per ring. |
+| **Sensor — Bridge Diagnostics** | Last boot, WiFi strength, WebSocket status, local IP. |
 | **Light** | Staircase lights (BNSL modules, or BNVL on the 344742). On/off control. |
 | **Select — Do Not Disturb** | Classe 300X (BNC3) only. Ringtone mode, as in the Home + Security app: ringtone on, temporarily muted, always muted. |
 | **Number — Do Not Disturb Duration** | Classe 300X (BNC3) only. How many minutes "temporarily muted" lasts (default 60). |
@@ -222,7 +222,7 @@ As a fallback, the integration also polls the API every 5 minutes. If the WebSoc
 
 To keep the connection alive, the integration **re-subscribes every hour** with a refreshed OAuth token on the existing connection — the same approach used by the official Android app. This prevents disconnections from token expiry.
 
-A **watchdog** monitors WebSocket health: if no messages are received for 10 minutes, the connection is flagged as stale and forcefully reconnected. During temporary cloud outages, entities remain available with their last known state instead of going unavailable.
+A **watchdog** monitors WebSocket health: if no messages are received for 10 minutes, the connection is flagged as stale and forcefully reconnected. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again.
 
 ### Data flow
 

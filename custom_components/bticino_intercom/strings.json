@@ -22,6 +22,16 @@
         "data": {
           "home_id": "Home"
         }
+      },
+      "init_options": {
+        "title": "BTicino Options",
+        "description": "You can change these later in the integration's options.",
+        "data": {
+          "light_as_lock": "Use light relay as door lock (Spanish installation method)",
+          "history_enabled": "Save call history (snapshots + vignettes on disk)",
+          "history_retention_days": "Days to keep calls",
+          "history_max_events": "Maximum number of stored calls"
+        }
       }
     },
     "error": {
@@ -43,37 +53,13 @@
         "data": {
           "light_as_lock": "Use light relay as door lock (Spanish installation method)",
           "history_enabled": "Save call history (snapshots + vignettes on disk)",
-          "history_retention_days": "Retention period",
-          "history_max_events": "Maximum number of stored events"
+          "history_retention_days": "Days to keep calls",
+          "history_max_events": "Maximum number of stored calls"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Failed to connect, please try again later."
-    },
-    "error": {
-      "cannot_connect": "Failed to connect, please try again later."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "External Door"
-      },
-      "internal_door": {
-        "name": "Internal Door"
-      }
-    },
-    "binary_sensor": {
-      "call": {
-        "name": "Call"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Last Event"
-      }
-    },
     "select": {
       "do_not_disturb": {
         "name": "Do not disturb",
@@ -83,6 +69,14 @@
           "always_muted": "Always muted"
         }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "The intercom did not say which bridge {name} is connected to, so the command cannot be sent."
+    },
+    "command_failed": {
+      "message": "{name}: the intercom did not carry out the command. {error}"
     }
   }
 }

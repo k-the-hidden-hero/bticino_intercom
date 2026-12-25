@@ -332,8 +332,7 @@ async def test_empty_topology_at_boot_keeps_entities_and_retries(
 
     A transient empty topology at startup must NOT delete previously
     registered entities: setup has to fail with ConfigEntryNotReady
-    (SETUP_RETRY) instead of proceeding with zero modules and letting
-    cleanup_orphaned_entities wipe the registry.
+    (SETUP_RETRY) instead of proceeding with zero modules.
     """
     mock_config_entry.add_to_hass(hass)
 

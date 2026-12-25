@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
+from pybticino import AsyncAccount, AuthHandler
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bticino_intercom.const import DOMAIN
@@ -83,6 +84,7 @@ def mock_modules_data() -> dict[str, Any]:
             "type": "BNDL",
             "name": "Porta Esterna",
             "reachable": True,
+            "last_user_interaction": 1700000000,
             "bridge": BRIDGE_MAC,
             "variant": "BNDL:bndl_doorlock",
         },
@@ -91,6 +93,7 @@ def mock_modules_data() -> dict[str, Any]:
             "type": "BNSL",
             "name": "Luci Scale",
             "reachable": True,
+            "last_user_interaction": 1700000000,
             "bridge": BRIDGE_MAC,
             "variant": "BNSL:bnsl_staircase_light",
         },
@@ -290,16 +293,15 @@ def ws_accepted_call() -> dict[str, Any]:
 @pytest.fixture
 def mock_auth_handler() -> AsyncMock:
     """Create a persistent mock AuthHandler."""
-    mock_auth = AsyncMock()
-    mock_auth.get_access_token = AsyncMock(return_value="fake_token")
-    mock_auth.set_tokens = MagicMock()
-    mock_auth.close_session = AsyncMock()
+    mock_auth = create_autospec(AuthHandler, instance=True)
+    mock_auth.get_access_token.return_value = "fake_token"
     return mock_auth
 
 
 def _build_account(modules_data: dict[str, Any], events_history: list[dict[str, Any]]) -> AsyncMock:
-    """Build a mock AsyncAccount for a given topology."""
-    mock_acct = AsyncMock()
+    """Build a mock AsyncAccount for a given topology, with the library's real signatures."""
+    mock_acct = create_autospec(AsyncAccount, instance=True)
+    mock_acct.auth_handler = create_autospec(AuthHandler, instance=True)
     mock_acct.homes = {
         HOME_ID: MagicMock(
             id=HOME_ID,
@@ -308,19 +310,9 @@ def _build_account(modules_data: dict[str, Any], events_history: list[dict[str, 
             modules=[MagicMock(id=mid, raw_data=mdata) for mid, mdata in modules_data.items()],
         )
     }
-    mock_acct.async_update_topology = AsyncMock()
-    mock_acct.async_get_home_status = AsyncMock(
-        return_value={
-            "body": {"home": {"modules": list(modules_data.values())}},
-        }
-    )
-    mock_acct.async_get_events = AsyncMock(
-        return_value={
-            "body": {"home": {"events": events_history}},
-        }
-    )
-    mock_acct.async_get_turn_servers = AsyncMock(return_value=[])
-    mock_acct.async_set_module_state = AsyncMock()
+    mock_acct.async_get_home_status.return_value = {"body": {"home": {"modules": list(modules_data.values())}}}
+    mock_acct.async_get_events.return_value = {"body": {"home": {"events": events_history}}}
+    mock_acct.async_get_turn_servers.return_value = []
     return mock_acct
 
 

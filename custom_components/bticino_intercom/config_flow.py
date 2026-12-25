@@ -1,6 +1,7 @@
 """Config flow for BTicino integration."""
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
@@ -37,37 +38,30 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     }
 )
 
-# Schema for the initial options step
-STEP_INIT_OPTIONS_SCHEMA = vol.Schema(
-    {
-        vol.Optional("light_as_lock", default=False): selector.BooleanSelector(),
-        vol.Optional(OPT_HISTORY_ENABLED, default=True): selector.BooleanSelector(),
-        vol.Optional(
-            OPT_HISTORY_RETENTION_DAYS,
-            default=HISTORY_DEFAULT_RETENTION_DAYS,
-        ): selector.NumberSelector(
-            selector.NumberSelectorConfig(
-                min=1,
-                max=HISTORY_MAX_RETENTION_DAYS,
-                step=1,
-                mode=selector.NumberSelectorMode.BOX,
-                unit_of_measurement="days",
-            ),
-        ),
-        vol.Optional(
-            OPT_HISTORY_MAX_EVENTS,
-            default=HISTORY_DEFAULT_MAX_EVENTS,
-        ): selector.NumberSelector(
-            selector.NumberSelectorConfig(
-                min=1,
-                max=HISTORY_MAX_MAX_EVENTS,
-                step=1,
-                mode=selector.NumberSelectorMode.BOX,
-                unit_of_measurement="events",
-            ),
-        ),
-    }
-)
+
+def _whole_number(maximum: int) -> selector.NumberSelector:
+    return selector.NumberSelector(
+        selector.NumberSelectorConfig(min=1, max=maximum, step=1, mode=selector.NumberSelectorMode.BOX)
+    )
+
+
+def _options_schema(current: Mapping[str, Any]) -> vol.Schema:
+    """Return the options form, filled with the current options."""
+    return vol.Schema(
+        {
+            vol.Optional("light_as_lock", default=current.get("light_as_lock", False)): selector.BooleanSelector(),
+            vol.Optional(
+                OPT_HISTORY_ENABLED, default=current.get(OPT_HISTORY_ENABLED, True)
+            ): selector.BooleanSelector(),
+            vol.Optional(
+                OPT_HISTORY_RETENTION_DAYS,
+                default=current.get(OPT_HISTORY_RETENTION_DAYS, HISTORY_DEFAULT_RETENTION_DAYS),
+            ): _whole_number(HISTORY_MAX_RETENTION_DAYS),
+            vol.Optional(
+                OPT_HISTORY_MAX_EVENTS, default=current.get(OPT_HISTORY_MAX_EVENTS, HISTORY_DEFAULT_MAX_EVENTS)
+            ): _whole_number(HISTORY_MAX_MAX_EVENTS),
+        }
+    )
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> AuthHandler:
@@ -91,48 +85,7 @@ class BticinoOptionsFlowHandler(config_entries.OptionsFlow):
             updated_options = {**self.config_entry.options, **user_input}
             return self.async_create_entry(title="", data=updated_options)
 
-        current = self.config_entry.options
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    "light_as_lock",
-                    default=current.get("light_as_lock", False),
-                ): selector.BooleanSelector(),
-                vol.Optional(
-                    OPT_HISTORY_ENABLED,
-                    default=current.get(OPT_HISTORY_ENABLED, True),
-                ): selector.BooleanSelector(),
-                vol.Optional(
-                    OPT_HISTORY_RETENTION_DAYS,
-                    default=current.get(OPT_HISTORY_RETENTION_DAYS, HISTORY_DEFAULT_RETENTION_DAYS),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=1,
-                        max=HISTORY_MAX_RETENTION_DAYS,
-                        step=1,
-                        mode=selector.NumberSelectorMode.BOX,
-                        unit_of_measurement="days",
-                    ),
-                ),
-                vol.Optional(
-                    OPT_HISTORY_MAX_EVENTS,
-                    default=current.get(OPT_HISTORY_MAX_EVENTS, HISTORY_DEFAULT_MAX_EVENTS),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=1,
-                        max=HISTORY_MAX_MAX_EVENTS,
-                        step=1,
-                        mode=selector.NumberSelectorMode.BOX,
-                        unit_of_measurement="events",
-                    ),
-                ),
-            }
-        )
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=schema,
-        )
+        return self.async_show_form(step_id="init", data_schema=_options_schema(self.config_entry.options))
 
 
 class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -209,7 +162,6 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(user_input[CONF_USERNAME])
             self._abort_if_unique_id_configured()
 
-            auth_handler = None
             account = None
             try:
                 auth_handler = await validate_input(self.hass, user_input)
@@ -229,9 +181,7 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._config_data[CONF_USERNAME] = user_input[CONF_USERNAME]
                 self._config_data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
 
-                if len(account.homes) == 0:
-                    return self.async_abort(reason="no_homes_found")
-                elif len(account.homes) == 1:
+                if len(account.homes) == 1:
                     home_id = next(iter(account.homes.keys()))
                     home_name = next(iter(account.homes.values())).name
                     self._config_data["home_id"] = home_id
@@ -246,9 +196,6 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             elif not errors and account and not account.homes:
                 return self.async_abort(reason="no_homes_found")
-
-            if auth_handler:
-                await auth_handler.close_session()
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
 
@@ -275,15 +222,7 @@ class BticinoConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_init_options(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial options step (e.g., light_as_lock)."""
-        errors: dict[str, str] = {}
-
         if user_input is not None:
-            options_data = {
-                "light_as_lock": user_input.get("light_as_lock", False),
-                OPT_HISTORY_ENABLED: user_input.get(OPT_HISTORY_ENABLED, True),
-                OPT_HISTORY_RETENTION_DAYS: user_input.get(OPT_HISTORY_RETENTION_DAYS, HISTORY_DEFAULT_RETENTION_DAYS),
-                OPT_HISTORY_MAX_EVENTS: user_input.get(OPT_HISTORY_MAX_EVENTS, HISTORY_DEFAULT_MAX_EVENTS),
-            }
-            return self.async_create_entry(title=self._config_title, data=self._config_data, options=options_data)
+            return self.async_create_entry(title=self._config_title, data=self._config_data, options=user_input)
 
-        return self.async_show_form(step_id="init_options", data_schema=STEP_INIT_OPTIONS_SCHEMA, errors=errors)
+        return self.async_show_form(step_id="init_options", data_schema=_options_schema({}))

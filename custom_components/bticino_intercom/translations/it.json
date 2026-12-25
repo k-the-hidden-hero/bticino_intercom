@@ -9,11 +9,28 @@
           "password": "Password"
         }
       },
+      "reauth_confirm": {
+        "title": "Autentica di nuovo BTicino",
+        "description": "Le credenziali di {username} sono scadute. Inserisci la password.",
+        "data": {
+          "password": "Password"
+        }
+      },
       "select_home": {
         "title": "Seleziona Casa BTicino",
         "description": "Trovate più case per il tuo account. Seleziona la casa che vuoi aggiungere.",
         "data": {
           "home_id": "Casa"
+        }
+      },
+      "init_options": {
+        "title": "Opzioni BTicino",
+        "description": "Potrai modificarle in seguito nelle opzioni dell'integrazione.",
+        "data": {
+          "light_as_lock": "Usa il relè dell'illuminazione come serratura (configurazione alternativa)",
+          "history_enabled": "Salva la cronologia delle chiamate (istantanee e miniature su disco)",
+          "history_retention_days": "Giorni di conservazione delle chiamate",
+          "history_max_events": "Numero massimo di chiamate salvate"
         }
       }
     },
@@ -24,40 +41,25 @@
     },
     "abort": {
       "already_configured": "L'account è già configurato.",
-      "no_homes_found": "Nessuna casa trovata per questo account BTicino."
+      "no_homes_found": "Nessuna casa trovata per questo account BTicino.",
+      "reauth_successful": "Autenticazione riuscita"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Opzioni Luci BTicino",
-        "description": "Configura il comportamento delle tue luci BTicino",
+        "title": "Opzioni BTicino",
+        "description": "Configura il comportamento dell'integrazione BTicino",
         "data": {
-          "light_as_lock": "Usa il relè dell'illuminazione come serratura (configurazione alternativa)"
+          "light_as_lock": "Usa il relè dell'illuminazione come serratura (configurazione alternativa)",
+          "history_enabled": "Salva la cronologia delle chiamate (istantanee e miniature su disco)",
+          "history_retention_days": "Giorni di conservazione delle chiamate",
+          "history_max_events": "Numero massimo di chiamate salvate"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Impossibile connettersi, riprova più tardi."
-    },
-    "error": {
-      "cannot_connect": "Impossibile connettersi, riprova più tardi."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Porta Esterna"
-      },
-      "internal_door": {
-        "name": "Porta Interna"
-      }
-    },
-    "binary_sensor": {
-      "call": {
-        "name": "Chiamata"
-      }
-    },
     "select": {
       "do_not_disturb": {
         "name": "Non disturbare",
@@ -67,6 +69,14 @@
           "always_muted": "Sempre silenzioso"
         }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "Il citofono non ha indicato a quale bridge è collegato {name}, quindi il comando non può essere inviato."
+    },
+    "command_failed": {
+      "message": "{name}: il citofono non ha eseguito il comando. {error}"
     }
   }
 }

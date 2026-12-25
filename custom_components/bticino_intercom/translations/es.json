@@ -9,11 +9,28 @@
           "password": "Contraseña"
         }
       },
+      "reauth_confirm": {
+        "title": "Volver a autenticar BTicino",
+        "description": "Las credenciales de {username} han caducado. Introduzca su contraseña.",
+        "data": {
+          "password": "Contraseña"
+        }
+      },
       "select_home": {
         "title": "Seleccionar casa BTicino",
         "description": "Se encontraron múltiples casas para su cuenta. Por favor, seleccione la casa que desea añadir.",
         "data": {
           "home_id": "Casa"
+        }
+      },
+      "init_options": {
+        "title": "Opciones de BTicino",
+        "description": "Podrá cambiarlas más adelante en las opciones de la integración.",
+        "data": {
+          "light_as_lock": "Usar relé de iluminación como cerradura (configuración alternativa)",
+          "history_enabled": "Guardar el historial de llamadas (instantáneas y miniaturas en el disco)",
+          "history_retention_days": "Días que se conservan las llamadas",
+          "history_max_events": "Número máximo de llamadas guardadas"
         }
       }
     },
@@ -24,44 +41,42 @@
     },
     "abort": {
       "already_configured": "La cuenta ya está configurada.",
-      "no_homes_found": "No se encontraron casas para esta cuenta BTicino."
+      "no_homes_found": "No se encontraron casas para esta cuenta BTicino.",
+      "reauth_successful": "La autenticación se ha renovado correctamente"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Opciones de iluminación BTicino",
-        "description": "Configure el comportamiento de su iluminación BTicino",
+        "title": "Opciones de BTicino",
+        "description": "Configure el comportamiento de la integración BTicino",
         "data": {
-          "light_as_lock": "Usar relé de iluminación como cerradura (configuración alternativa)"
+          "light_as_lock": "Usar relé de iluminación como cerradura (configuración alternativa)",
+          "history_enabled": "Guardar el historial de llamadas (instantáneas y miniaturas en el disco)",
+          "history_retention_days": "Días que se conservan las llamadas",
+          "history_max_events": "Número máximo de llamadas guardadas"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "No se puede conectar, por favor inténtelo de nuevo más tarde."
-    },
-    "error": {
-      "cannot_connect": "No se puede conectar, por favor inténtelo de nuevo más tarde."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Puerta exterior"
-      },
-      "internal_door": {
-        "name": "Puerta interior"
+    "select": {
+      "do_not_disturb": {
+        "name": "No molestar",
+        "state": {
+          "ringtone_on": "Tono de llamada activado",
+          "temporarily_muted": "Silenciado temporalmente",
+          "always_muted": "Siempre silenciado"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "El videoportero no ha indicado a qué bridge está conectado {name}, por lo que no se puede enviar la orden."
     },
-    "binary_sensor": {
-      "call": {
-        "name": "Llamada"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Último evento"
-      }
+    "command_failed": {
+      "message": "{name}: el videoportero no ha ejecutado la orden. {error}"
     }
   }
 }
