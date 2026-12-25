@@ -902,11 +902,12 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
     async def _await_pending_terminates(self) -> None:
         """Wait for the terminates that earlier closes started, if any still runs.
 
-        Every offer that arrives meanwhile waits for them. An offer cancelled
-        while waiting must not cancel a terminate and leak the slot, and
-        asyncio.wait leaves the tasks it waits for running.
+        Every offer that arrives meanwhile waits for them, and for those of the
+        streams that close during the wait. An offer cancelled while waiting
+        must not cancel a terminate and leak the slot, and asyncio.wait leaves
+        the tasks it waits for running.
         """
-        if self._pending_terminates:
+        while self._pending_terminates:
             await asyncio.wait(self._pending_terminates)
 
     async def async_handle_web_rtc_offer(self, offer_sdp: str) -> str | None:

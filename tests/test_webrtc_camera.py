@@ -819,8 +819,9 @@ async def test_a_second_viewer_does_not_strand_the_answered_call(hass, mock_setu
     assert [call.args[0] for call in signaling.send_terminate.await_args_list] == ["sess_incoming", "sess_live"]
 
 
-async def test_a_new_offer_waits_for_every_stream_that_closed(hass, mock_setup_entry):
-    """Two streams close together: each one still holds its slot until its terminate is out."""
+@pytest.mark.parametrize("second_close", ["before the offer", "while the offer waits"])
+async def test_a_new_offer_waits_for_every_stream_that_closed(hass, mock_setup_entry, second_close):
+    """Two streams close: each one still holds its slot until its terminate is out."""
     camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
     await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone", [].append)
     await _open_live_view(camera, signaling, "tablet", "sess_live")
@@ -833,17 +834,22 @@ async def test_a_new_offer_waits_for_every_stream_that_closed(hass, mock_setup_e
     signaling.send_terminate = AsyncMock(side_effect=terminate)
     signaling.send_offer = AsyncMock(return_value="sess_next")
 
-    camera.close_webrtc_session("phone")
     camera.close_webrtc_session("tablet")
+    if second_close == "before the offer":
+        camera.close_webrtc_session("phone")
     offer = hass.async_create_task(camera.async_handle_async_webrtc_offer(_OFFER_SDP, "next", [].append))
+    if second_close == "while the offer waits":
+        await asyncio.sleep(0)
+        camera.close_webrtc_session("phone")
 
     released["sess_live"].set()
     for _ in range(5):
         await asyncio.sleep(0)
-    signaling.send_offer.assert_not_called()
-
+    offers_meanwhile = signaling.send_offer.await_count
     released["sess_incoming"].set()
     await offer
+
+    assert offers_meanwhile == 0
     signaling.send_offer.assert_awaited_once()
     camera._cancel_answer_watchdog()
 
