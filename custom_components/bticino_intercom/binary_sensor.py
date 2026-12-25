@@ -182,12 +182,14 @@ class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
         super()._handle_coordinator_update()
 
     @callback
-    def _handle_call_received(self, state: bool, module_id: str | None) -> None:
+    def _handle_call_received(self, state: bool, module_id: str | None, session_id: str | None = None) -> None:
         """Handle the dispatcher signal for incoming calls."""
         if module_id == self._module_id:
             _LOGGER.debug("Handling call signal for %s: state=%s", self.entity_id, state)
-            if not state or not self.is_on:
+            if not state or not self.is_on or (session_id and self._ringing.get("session_id") != session_id):
                 self._ringing = {}
+            if state and session_id:
+                self._ringing["session_id"] = session_id
             self._attr_is_on = state
             self.async_write_ha_state()
 

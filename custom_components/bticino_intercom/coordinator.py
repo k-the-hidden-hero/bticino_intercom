@@ -148,6 +148,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         # ring timer leaves these calls alone: they end with the device's
         # terminate or with whoever hangs up (#72).
         self._answered_modules: set[str] = set()
+        # Units whose ring is on, but whose `ring` event waits for the picture
+        self._rings_awaiting_picture: set[str] = set()
         # Populated by __init__.py after entry setup.
         self.history: EventHistoryStore | None = None
 
@@ -415,6 +417,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             data["snapshot_url"] = snapshot_url
             data["vignette_url"] = vignette_url
             data["camera_entity_id"] = camera_entity_id
+        elif module_id:
+            self._rings_awaiting_picture.discard(module_id)
         if reason:
             data["reason"] = reason
 
@@ -740,17 +744,22 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             # so re-sending it there would only restart the auto-off timer.
             announced_by_rtc_offer = bool(self._active_call)
             calling_module_id = calling_module_id or self._resolve_calling_module()
-            if (
-                calling_module_id
+            starts_the_ring = (
+                calling_module_id is not None
                 and not announced_by_rtc_offer
                 and not self._is_session_recently_closed(extra_params.get("session_id"))
-            ):
+            )
+            if starts_the_ring:
                 # No offer arrived, so this push is the only notice of the
                 # ring we will get - without this the binary_sensor and the
                 # event entity never fire at all (#67, #58). They need no
-                # picture, so they don't wait for the download below.
+                # picture, so they don't wait for the download below. The
+                # session goes along, so that the ring can be rejected by then.
                 self._answered_modules.discard(calling_module_id)
-                async_dispatcher_send(self.hass, SIGNAL_CALL_RECEIVED, True, calling_module_id)
+                self._rings_awaiting_picture.add(calling_module_id)
+                async_dispatcher_send(
+                    self.hass, SIGNAL_CALL_RECEIVED, True, calling_module_id, extra_params.get("session_id")
+                )
 
             # Download images to local storage BEFORE firing events,
             # so automations/notifications have images available immediately.
@@ -782,7 +791,13 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                     "vignette_url": vignette_url,
                 }
 
-            if calling_module_id:
+            ended_meanwhile = starts_the_ring and calling_module_id not in self._rings_awaiting_picture
+            self._rings_awaiting_picture.discard(calling_module_id)
+            if ended_meanwhile:
+                # Rejected or timed out during the download: its `end` is out
+                # already, before the history had a record to close.
+                await self._close_history_event(event_id, EVENT_TYPE_TERMINATED)
+            elif calling_module_id:
                 self._fire_call_event(
                     "ring",
                     calling_module_id,

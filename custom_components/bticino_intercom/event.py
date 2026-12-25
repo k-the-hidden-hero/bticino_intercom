@@ -52,7 +52,7 @@ class BticinoDoorbellEvent(BticinoEntity, EventEntity):
         self._attr_extra_state_attributes = {"module_id": module_id}
 
     @callback
-    def _handle_call_received(self, state: bool, module_id: str | None) -> None:
+    def _handle_call_received(self, state: bool, module_id: str | None, session_id: str | None = None) -> None:
         """Handle the dispatcher signal for incoming calls."""
         if module_id == self._module_id and state:
             _LOGGER.debug("Doorbell event triggered for %s", self.entity_id)

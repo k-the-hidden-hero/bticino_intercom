@@ -1645,7 +1645,7 @@ class TestPushesDoNotWaitForTheCloud:
         coordinator.history = MagicMock()
         coordinator.history.async_record_call = AsyncMock(side_effect=lambda **_: order.append("picture"))
         async_dispatcher_connect(
-            hass, SIGNAL_CALL_RECEIVED, callback(lambda state, _module_id: order.append(f"ringing {state}"))
+            hass, SIGNAL_CALL_RECEIVED, callback(lambda state, *_: order.append(f"ringing {state}"))
         )
         hass.bus.async_listen("bticino_intercom_call", callback(lambda event: order.append(event.data["type"])))
 

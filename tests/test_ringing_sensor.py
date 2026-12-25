@@ -1,5 +1,6 @@
 """Current ringing state is readable without a custom-event subscription."""
 
+import asyncio
 import logging
 from copy import deepcopy
 from datetime import timedelta
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_capture_events, async_fire_time_changed
 
 from custom_components.bticino_intercom.const import (
@@ -15,6 +17,7 @@ from custom_components.bticino_intercom.const import (
     CALL_SENSOR_TIMEOUT,
     DOMAIN,
     EVENT_CALL,
+    EVENT_TYPE_TERMINATED,
     SIGNAL_CALL_RECEIVED,
 )
 
@@ -288,3 +291,35 @@ async def test_status_only_ring_is_rejected_among_several_units(hass, test_ring,
         ("end", EXTERNAL_UNIT_2_ID, "test-2", "rejected")
     ]
     mock_signaling_client.send_terminate.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["rejected", "timeout"])
+async def test_a_ring_can_end_while_its_picture_downloads(hass, live_ring, ws_incoming_call, reason):
+    """Without an offer the sensor turns on first, and the `ring` event follows the picture."""
+    coord, entity_id = live_ring
+    del coord.data["modules"][EXTERNAL_UNIT_2_ID]
+    events = async_capture_events(hass, EVENT_CALL)
+    downloaded = asyncio.Event()
+
+    async def record_call(**_) -> None:
+        await downloaded.wait()
+
+    coord.history = AsyncMock()
+    coord.history.async_record_call.side_effect = record_call
+    push = hass.async_create_task(coord._process_websocket_event(ws_incoming_call))
+    await asyncio.sleep(0)
+    state = hass.states.get(entity_id)
+    assert state.state == "on"
+    assert state.attributes["ringing"] == {"session_id": SESSION_ID}
+
+    if reason == "rejected":
+        await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
+    else:
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
+    downloaded.set()
+    await push
+    await hass.async_block_till_done()
+
+    assert [(event.data["type"], event.data.get("reason")) for event in events] == [("end", reason)]
+    assert hass.states.get(entity_id).state == "off"
+    coord.history.async_close_call.assert_awaited_with(event_id=SESSION_ID, event_type=EVENT_TYPE_TERMINATED)
