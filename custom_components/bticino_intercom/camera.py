@@ -844,7 +844,9 @@ class BticinoWebRTCCamera(_VisitorCamera):
             return
 
         call = self.coordinator.answerable_call(self._module_id)
-        if call and not self._wants_to_talk(offer_sdp):
+        # A ring that does not say where it comes from is kept under the bridge.
+        ringing = self.coordinator.untaken_call(self._module_id) or self.coordinator.untaken_call(device_id)
+        if ringing and not self._wants_to_talk(offer_sdp):
             send_message(WebRTCError(code="ringing", message="Somebody is at the door: answer to see the video"))
             return
         if call is None and self._ended and utcnow() < self._ended[0]:

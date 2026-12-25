@@ -523,6 +523,22 @@ async def test_a_camera_shown_on_a_dashboard_leaves_the_ring_to_everybody(home, 
     home.signaling.send_answer.assert_awaited_once()
 
 
+async def test_a_dashboard_leaves_a_ring_without_an_offer_alone(home, ws_incoming_call):
+    """Some bridges never send one here, and on the others the photo can come first."""
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    await home.push(ws_incoming_call)
+    assert _errors(await home.open_camera("dashboard", offer=WATCH)) == ["ringing"]
+    home.signaling.send_offer.assert_not_awaited()
+
+
+async def test_a_dashboard_leaves_a_ring_from_an_unknown_entrance_alone(home, ws_rtc_offer):
+    del ws_rtc_offer["extra_params"]["data"]["session_description"]["module_id"]
+    await home.push(ws_rtc_offer)
+    for unit in (EXTERNAL_UNIT_ID, EXTERNAL_UNIT_2_ID):
+        assert _errors(await home.open_camera("dashboard", unit, WATCH)) == ["ringing"]
+    home.signaling.send_offer.assert_not_awaited()
+
+
 async def test_a_dashboard_does_not_take_the_video_from_who_answered(home, ws_rtc_offer):
     await home.push(ws_rtc_offer)
     await home.open_camera("card")
@@ -891,6 +907,31 @@ def _snapshot_camera(hass):
         for entity in hass.data["entity_components"]["camera"].entities
         if str(entity.unique_id).endswith("_last_snapshot")
     )
+
+
+async def test_the_picture_is_never_of_the_visitor_before(hass, home, pictures, ws_rtc_offer, ws_incoming_call):
+    """Even when this ring is over while the photo of another call is still on its way."""
+    history = home.coordinator.history
+    older = asyncio.create_task(
+        history.async_record_call(
+            event_id="older",
+            module_id=EXTERNAL_UNIT_ID,
+            module_name=None,
+            snapshot_url="https://example.com/older.jpg",
+            vignette_url=None,
+            event_timestamp=1,
+        )
+    )
+    await asyncio.sleep(0)
+    newer = asyncio.create_task(
+        history.async_record_call(
+            event_id="newer", module_id=EXTERNAL_UNIT_ID, module_name=None, snapshot_url=None, vignette_url=None
+        )
+    )
+    await asyncio.sleep(0)
+    assert home.coordinator.latest_call_id({EXTERNAL_UNIT_ID}) == "newer"
+    pictures.set()
+    await asyncio.gather(older, newer)
 
 
 async def test_the_picture_gets_a_new_address_at_the_ring_and_with_the_photo(

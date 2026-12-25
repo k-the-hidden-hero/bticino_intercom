@@ -608,12 +608,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         _LOGGER.info("Incoming call (RTC offer) from %s (%s)", display_name, display_id)
         call = {
             "session_id": session_id,
-            "tag_id": extra_params.get("tag_id"),
-            "correlation_id": extra_params.get("correlation_id"),
             "device_id": device_id,
             "module_id": module_id,
             "sdp": session_desc.get("sdp"),
-            "modules": session_desc.get("modules", []),
         }
 
         # Prepare the signaling client for answer-mode WebRTC
@@ -702,7 +699,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Return the latest call of these units, or of all: an open one, or the history's."""
         for call in reversed(self._active_calls.values()):
             if call.get("session_id") and (
-                module_ids is None or not module_ids.isdisjoint((call.get("module_id"), call.get("device_id")))
+                module_ids is None or (call.get("module_id") or call.get("device_id")) in module_ids
             ):
                 return call["session_id"]
         events = self.history.list_events() if self.history else []
@@ -714,21 +711,21 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         call = self._find_call(call_id) or event
         return str(self._module_name(call.get("module_id") or call.get("device_id") or self._main_device_id))
 
-    def answerable_call(self, module_id: str | None) -> dict[str, Any] | None:
-        """Return the call that rings at a unit and that nobody took yet.
-
-        None also when the device's offer has not arrived: it is what gets
-        answered, and it can be answered once.
-        """
+    def untaken_call(self, module_id: str | None) -> dict[str, Any] | None:
+        """Return the call of a unit that nobody took yet."""
         call = self._active_calls.get(module_id)
-        if (
-            call
-            and call.get("sdp")
-            and call.get("session_id")
-            and call.get("module_id") == module_id
-            and not call.get("answered")
-            and call.get("session_id") not in self._taken_sessions
-        ):
+        if call and not call.get("answered") and call.get("session_id") not in self._taken_sessions:
+            return call
+        return None
+
+    def answerable_call(self, module_id: str | None) -> dict[str, Any] | None:
+        """Return the call that rings at a unit and that can be answered here.
+
+        That takes the device's offer: it is what gets answered, and it can be
+        answered once. Some bridges never send it here (#72).
+        """
+        call = self.untaken_call(module_id)
+        if call and call.get("sdp") and call.get("session_id") and call.get("module_id") == module_id:
             return call
         return None
 

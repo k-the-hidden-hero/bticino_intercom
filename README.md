@@ -71,7 +71,7 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
 
-The `bticino_intercom.reject_call` action asks the intercom to end the ring, and fails when the request cannot be sent. A call that somebody has already answered goes on.
+The `bticino_intercom.reject_call` action asks the intercom to end the ring, and fails when the request cannot be sent. A call that somebody has already answered goes on. On the models whose video arrives only as a phone notification (see the note at the top) there is nothing to end from here: only Home Assistant stops ringing.
 
 ### While the doorbell rings
 
@@ -239,7 +239,7 @@ As a fallback, the integration also polls the API every 5 minutes. If the WebSoc
 
 Every hour the integration moves to a new connection with a fresh token, and closes the old one once the new one is ready, so no call is lost in between.
 
-A connection that died without closing, for example after a router restart, is noticed in about two minutes and opened again. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again. The locks and the doorbell stay available, because a ring and an "open" can still get through. A command that fails says so.
+A connection that died without closing, for example after a router restart, is noticed in about two minutes and opened again. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again. The call sensor and the doorbell stay available, because a ring can still get through. A command that fails says so.
 
 ### Data flow
 

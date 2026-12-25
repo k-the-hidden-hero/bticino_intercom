@@ -194,33 +194,35 @@ class EventHistoryStore:
         in place (new URLs replace missing ones) rather than duplicated. A
         photo that comes late takes the place of the SOUND ONLY placeholder.
         """
-        async with self._lock:
-            record = next((e for e in self._events if e.get("event_id") == event_id), None)
-            created = record is None
-            if record is None:
-                record = {
-                    "event_id": event_id,
-                    "module_id": module_id,
-                    "module_name": module_name,
-                    "event_type": "incoming_call",
-                    "timestamp": event_timestamp or _now_ts(),
-                    "ended_at": None,
-                    "answered": None,
-                    "snapshot_file": None,
-                    "vignette_file": None,
-                }
-                # Keep the list newest-first by timestamp, not by arrival:
-                # a call backfilled from polling can be older than one that
-                # arrived by push after it, and the cameras read index 0.
-                index = next(
-                    (i for i, e in enumerate(self._events) if (e.get("timestamp") or 0) <= record["timestamp"]),
-                    len(self._events),
-                )
-                self._events.insert(index, record)
-            else:
-                if module_name and not record.get("module_name"):
-                    record["module_name"] = module_name
+        # Before the lock, which another call's download can hold for a while:
+        # until then the cameras would show the visitor before.
+        record = next((e for e in self._events if e.get("event_id") == event_id), None)
+        created = record is None
+        if record is None:
+            record = {
+                "event_id": event_id,
+                "module_id": module_id,
+                "module_name": module_name,
+                "event_type": "incoming_call",
+                "timestamp": event_timestamp or _now_ts(),
+                "ended_at": None,
+                "answered": None,
+                "snapshot_file": None,
+                "vignette_file": None,
+            }
+            # Keep the list newest-first by timestamp, not by arrival:
+            # a call backfilled from polling can be older than one that
+            # arrived by push after it, and the cameras read index 0.
+            index = next(
+                (i for i, e in enumerate(self._events) if (e.get("timestamp") or 0) <= record["timestamp"]),
+                len(self._events),
+            )
+            self._events.insert(index, record)
+        else:
+            if module_name and not record.get("module_name"):
+                record["module_name"] = module_name
 
+        async with self._lock:
             urls = {"snapshot": snapshot_url, "vignette": vignette_url}
             for kind, url in urls.items():
                 previous = record.get(f"{kind}_file")

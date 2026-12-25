@@ -1,6 +1,6 @@
 reject_call:
   name: Reject Call
-  description: Reject the active incoming call, terminating it for all devices.
+  description: Reject a ring, on every device where the intercom allows it. A call that somebody has already answered goes on.
   fields:
     session_id:
       name: Session ID
@@ -10,7 +10,7 @@ reject_call:
         text:
     entry_id:
       name: Config Entry ID
-      description: The config entry to reject the call for. Defaults to the first entry.
+      description: The config entry to reject the call for. Defaults to all of them.
       required: false
       selector:
         text:

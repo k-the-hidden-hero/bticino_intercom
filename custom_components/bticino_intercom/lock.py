@@ -1,5 +1,6 @@
 """Platform for lock integration."""
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, ClassVar
@@ -93,12 +94,12 @@ class BticinoLock(BticinoCommandEntity, LockEntity):
         await self._async_command(self._lock_state, is_locked=True)
 
     async def _async_command(self, state: dict[str, Any], *, is_locked: bool) -> None:
-        """Show the new state at once, and the polled one again if the command fails."""
+        """Show the new state at once, and the polled one again if the command does not finish."""
         self._attr_is_locked = is_locked
         self.async_write_ha_state()
         try:
             await self._async_send_state(state)
-        except HomeAssistantError:
+        except (HomeAssistantError, asyncio.CancelledError):
             self._cancel_relock()
             self._attr_is_locked = self._polled_is_locked
             self.async_write_ha_state()

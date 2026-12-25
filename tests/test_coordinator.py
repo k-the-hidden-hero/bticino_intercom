@@ -56,7 +56,6 @@ class TestRtcOffer:
         assert coordinator.active_call["module_id"] == EXTERNAL_UNIT_ID
         assert coordinator.active_call["device_id"] == BRIDGE_MAC
         assert coordinator.active_call["sdp"] is not None
-        assert len(coordinator.active_call["modules"]) == 2
 
     async def test_offer_sets_signaling_session(
         self, coordinator: BticinoIntercomCoordinator, ws_rtc_offer: dict
@@ -810,7 +809,6 @@ class TestOfferCopies:
             results = [await coordinator._process_websocket_event(copy) for copy in self._copies(ws_rtc_offer, 9)]
 
         assert results == [True] + [False] * 8
-        assert coordinator.active_call["tag_id"] == "tag-0"
         signaling.set_session_from_push.assert_called_once()
         assert signaling.set_session_from_push.call_args.kwargs["tag_id"] == "tag-0"
         assert caplog.text.count("Incoming call (RTC offer)") == 1

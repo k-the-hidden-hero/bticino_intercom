@@ -214,6 +214,26 @@ async def test_a_failed_command_is_reported_and_the_state_put_back(
     assert "last_unlocked" not in state.attributes
 
 
+async def test_an_unlock_that_is_cancelled_is_not_shown_for_ever(hass, mock_setup_entry, mock_account) -> None:
+    """An automation in `mode: restart` cancels it while the cloud is still answering."""
+    entity_id = _lock_of(hass, LOCK_MODULE_ID)
+    asked = asyncio.Event()
+
+    async def slow(**_):
+        asked.set()
+        await asyncio.Event().wait()
+
+    mock_account.async_set_module_state.side_effect = slow
+    lock = next(e for e in hass.data["entity_components"][LOCK_DOMAIN].entities if e.entity_id == entity_id)
+    unlock = asyncio.create_task(lock.async_unlock())
+    await asked.wait()
+    assert hass.states.get(entity_id).state == LockState.UNLOCKED
+
+    unlock.cancel()
+    await asyncio.wait({unlock})
+    assert hass.states.get(entity_id).state == LockState.LOCKED
+
+
 @pytest.mark.parametrize("service", ["unlock", "open", "lock"])
 async def test_a_lock_without_a_bridge_reports_it(
     hass: HomeAssistant,
