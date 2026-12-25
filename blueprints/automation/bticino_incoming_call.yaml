@@ -3,8 +3,10 @@ blueprint:
   description: >
     Sends an actionable notification when the doorbell rings.
     Android devices ring like a phone call (alarm stream).
-    Tapping Answer opens the dashboard and starts the video call.
+    Tapping Answer opens the dashboard, where the BTicino intercom card
+    (bticino_ha_extras) answers the call.
   domain: automation
+  source_url: https://github.com/k-the-hidden-hero/bticino_intercom/blob/main/blueprints/automation/bticino_incoming_call.yaml
   input:
     notify_service:
       name: Notification Service
@@ -30,10 +32,23 @@ action:
   - variables:
       session_id: "{{ trigger.event.data.session_id }}"
       module_name: "{{ trigger.event.data.module_name | default('Intercom') }}"
-      camera_entity: "{{ trigger.event.data.camera_entity_id | default('') }}"
-      vignette: "{{ trigger.event.data.vignette_url | default('') }}"
+      camera_entity: "{{ trigger.event.data.camera_entity_id or '' }}"
+      vignette: "{{ trigger.event.data.vignette_url or '' }}"
       dashboard: !input dashboard_path
       tag: "bticino_call_{{ session_id }}"
+
+  - alias: "Wait for the photo of this ring, which can come after the ring"
+    wait_for_trigger:
+      - platform: event
+        event_type: bticino_intercom_call
+        event_data:
+          session_id: "{{ session_id }}"
+    timeout:
+      seconds: "{{ 0 if vignette else 5 }}"
+
+  - alias: "Stop here if the call ended meanwhile"
+    condition: template
+    value_template: "{{ wait.trigger is none or wait.trigger.event.data.type != 'end' }}"
 
   - service: !input notify_service
     data:
@@ -47,10 +62,13 @@ action:
           interruption-level: time-sensitive
           sound:
             name: "/bticino_intercom/doorbell.wav"
-        image: "{{ vignette }}"
+        image: "{{ vignette or (wait.trigger.event.data.vignette_url if wait.trigger else '') or '' }}"
         actions:
-          - action: "ANSWER_{{ session_id }}"
+          # The app opens the dashboard itself; the card there reads ?answer=
+          - action: URI
             title: "Answer"
+            uri: >-
+              /{{ dashboard.lstrip('/') }}{{ '&' if '?' in dashboard else '?' }}answer={{ camera_entity }}
           - action: "REJECT_{{ session_id }}"
             title: "Reject"
 
@@ -58,11 +76,8 @@ action:
       - platform: event
         event_type: mobile_app_notification_action
         event_data:
-          action: "ANSWER_{{ session_id }}"
-      - platform: event
-        event_type: mobile_app_notification_action
-        event_data:
           action: "REJECT_{{ session_id }}"
+        id: reject
       - platform: event
         event_type: bticino_intercom_call
         event_data:
@@ -70,39 +85,18 @@ action:
           session_id: "{{ session_id }}"
     timeout: "00:00:35"
 
-  - choose:
-      - conditions:
-          - condition: template
-            value_template: >
-              {{ wait.trigger and 'ANSWER' in (wait.trigger.event.data.action | default('')) }}
-        sequence:
-          - service: !input notify_service
-            data:
-              message: clear_notification
-              data:
-                tag: "{{ tag }}"
-          - event: mobile_app.navigate
-            event_data:
-              path: "/{{ dashboard }}?answer={{ camera_entity }}"
-
-      - conditions:
-          - condition: template
-            value_template: >
-              {{ wait.trigger and 'REJECT' in (wait.trigger.event.data.action | default('')) }}
-        sequence:
-          - service: bticino_intercom.reject_call
-          - service: !input notify_service
-            data:
-              message: clear_notification
-              data:
-                tag: "{{ tag }}"
-
-    default:
-      - service: !input notify_service
+  - if: "{{ wait.trigger is not none and wait.trigger.id == 'reject' }}"
+    then:
+      - service: bticino_intercom.reject_call
+        continue_on_error: true
         data:
-          message: clear_notification
-          data:
-            tag: "{{ tag }}"
+          entry_id: "{{ trigger.event.data.entry_id }}"
+
+  - service: !input notify_service
+    data:
+      message: clear_notification
+      data:
+        tag: "{{ tag }}"
 
 mode: parallel
 max: 5

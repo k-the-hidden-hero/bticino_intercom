@@ -3,7 +3,9 @@ blueprint:
   description: >-
     Automatically opens the door when the doorbell rings during a specified
     time window. Useful for expected deliveries or regular visitors.
-    Optionally sends a notification when the door is auto-opened.
+    Optionally sends a notification when the door is auto-opened, or when it
+    did not open. Test rings (bticino_intercom.inject_test_event) don't open
+    the door, unless you give them a session_id that doesn't start with "test-".
   domain: automation
   source_url: https://github.com/k-the-hidden-hero/bticino_intercom/blob/main/blueprints/automation/doorbell_auto_open.yaml
   input:
@@ -48,7 +50,7 @@ blueprint:
           unit_of_measurement: seconds
     send_notification:
       name: Send Notification
-      description: Send a notification when the door is auto-opened.
+      description: Send a notification when the door is auto-opened, or did not open.
       default: true
       selector:
         boolean:
@@ -67,6 +69,8 @@ max_exceeded: silent
 trigger:
   - platform: state
     entity_id: !input call_sensor
+    # Not from "unavailable": the cloud coming back during a ring is no new ring
+    from: "off"
     to: "on"
 
 condition:
@@ -74,30 +78,53 @@ condition:
     after: !input time_start
     before: !input time_end
 
+variables:
+  call_sensor: !input call_sensor
+  door_lock: !input door_lock
+  send_notification: !input send_notification
+  notify_device: !input notify_device
+
 action:
+  - alias: "Wait for the details of the call, which follow the ring at once"
+    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).session_id is defined }}"
+    timeout:
+      seconds: 1
+
+  - alias: "Stop here for a test ring"
+    condition: template
+    value_template: "{{ not ((state_attr(call_sensor, 'ringing') or {}).session_id or '').startswith('test-') }}"
+
   - alias: "Wait before opening"
     delay:
       seconds: !input open_delay
 
+  - variables:
+      opened: false
+
   - alias: "Open the door"
-    service: lock.unlock
-    target:
-      entity_id: !input door_lock
+    continue_on_error: true
+    sequence:
+      - service: lock.unlock
+        target:
+          entity_id: "{{ door_lock }}"
+      # Home Assistant skips an unavailable lock without an error
+      - variables:
+          opened: "{{ has_value(door_lock) }}"
 
   - alias: "Notify if enabled"
     if:
-      - condition: template
-        value_template: "{{ send_notification }}"
+      - "{{ send_notification }}"
+      - "{{ notify_device not in ['', none] }}"
     then:
-      - domain: mobile_app
-        type: notify
-        device_id: !input notify_device
-        title: "Door Auto-Opened"
-        message: "The door was automatically opened (scheduled auto-open)"
+      # Not a device action: with no phone chosen, it would make the whole
+      # automation invalid
+      - service: "notify.{{ ('mobile_app_' ~ device_attr(notify_device, 'name')) | slugify }}"
         data:
-          tag: bticino_auto_open
-          ttl: 0
-          priority: high
-
-variables:
-  send_notification: !input send_notification
+          title: "{{ 'Door Auto-Opened' if opened else 'Door Not Opened' }}"
+          message: >-
+            {{ 'The door was automatically opened (scheduled auto-open)' if opened
+            else 'Someone rang, but the door did not open (scheduled auto-open)' }}
+          data:
+            tag: bticino_auto_open
+            ttl: 0
+            priority: high
