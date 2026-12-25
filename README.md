@@ -43,7 +43,7 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 | **Camera** | WebRTC live video streaming and event snapshots. One entity per external unit. |
 | **Event** | Doorbell ring detection (`EventDeviceClass.DOORBELL`). Fires on incoming calls. |
 | **Lock** | Control door locks (BNDL modules). Open/close with optimistic state and automatic relock timer. |
-| **Binary Sensor** | Real-time incoming call detection (BNEU external units). Auto-off after 30 seconds. |
+| **Binary Sensor** | On while an external unit (BNEU) rings: until somebody answers or rejects the call, 30 seconds at most. |
 | **Sensor — Last Event** | What happened in the last call (incoming, accepted, missed, answered elsewhere, terminated), with timestamp and snapshot URLs. |
 | **Sensor — Last Call Timestamp** | Timestamp sensor for the most recent completed call. |
 | **Sensor — Calls** | Calls among the last 20 events the cloud returns, with `answered` and `missed` attributes. It is a moving window, not a running total: it goes down as old calls drop out. To act on a ring, use the doorbell **Event** entity, which fires once per ring. |
@@ -63,9 +63,21 @@ The integration fires these events on the Home Assistant bus, for automations an
 - `bticino_intercom_answered_elsewhere`: the call was answered on another device
 - `bticino_intercom_missed_call`: nobody answered
 - `bticino_intercom_terminated`: the call ended
-- `bticino_intercom_call`: one event when a call rings (`type: ring`, with the snapshot and the camera entity) and one when it ends (`type: end`, with a `reason`)
+- `bticino_intercom_call`: the steps of a call, in `type`. All of them carry the call's `session_id`
+  - `ring`: somebody rings. It comes once per call, with the camera entity, usually before the visitor's photo
+  - `snapshot`: the photo can be shown, in `snapshot_url` and `vignette_url`
+  - `end`: the call is over, for the `reason` given: `rescind` (answered on another device), `terminate`, `rejected`, `missed`, `timeout` or `new_call`
 
 The `bticino_intercom.reject_call` action ends the ringing call on every device.
+
+### While the doorbell rings
+
+The intercom sends its video to one client at a time, and as soon as one takes it the cloud stops the ringing on all the others. So while it rings:
+
+- Everybody gets the visitor's photo, on the doorbell sensor, in the events and on the camera.
+- The video goes to whoever answers. With the [BTicino card](https://github.com/k-the-hidden-hero/bticino_ha_extras) that is the answer button.
+- A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing.
+- When the call was answered on one screen, the other screens say so.
 
 ### Automation Blueprints
 
@@ -106,7 +118,7 @@ Home Assistant 2026.11 added two-way audio to its own camera player, as a Labs p
 Things to know:
 
 - Pressing the microphone restarts the stream: the player closes the running session and opens a new one that carries your voice. The video drops for a moment.
-- If the doorbell is ringing and the intercom sent its call video, the first stream answers that call. Pressing the microphone then ends that call and opens a live view of the same unit, with the microphone on.
+- To answer a ring, use the BTicino card. While the doorbell rings, Home Assistant's player shows the visitor's photo and keeps its microphone button off (see [While the doorbell rings](#while-the-doorbell-rings)). When the live view was already open, pressing the microphone answers the call.
 - The browser limits below still apply: the intercom only works with Chromium-based browsers.
 
 ### Light as Lock mode
@@ -220,9 +232,9 @@ When someone rings your doorbell, the event is delivered via WebSocket in under 
 
 As a fallback, the integration also polls the API every 5 minutes. If the WebSocket connection drops, it automatically reconnects with an exponential backoff strategy.
 
-To keep the connection alive, the integration **re-subscribes every hour** with a refreshed OAuth token on the existing connection — the same approach used by the official Android app. This prevents disconnections from token expiry.
+Every hour the integration moves to a new connection with a fresh token, and closes the old one once the new one is ready, so no call is lost in between.
 
-A **watchdog** monitors WebSocket health: if no messages are received for 10 minutes, the connection is flagged as stale and forcefully reconnected. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again.
+A connection that died without closing, for example after a router restart, is noticed in about two minutes and opened again. During a short cloud outage, entities keep their last known state; when three polls in a row fail, they become unavailable until the cloud answers again.
 
 ### Data flow
 
@@ -256,7 +268,8 @@ Call it from **Developer Tools > Services**:
 ```yaml
 service: bticino_intercom.inject_test_event
 data:
-  device_id: "00:03:50:xx:xx:xx"   # optional, defaults to first module
+  camera: camera.front_door  # optional: the entrance that rings, needed with more than one
+  record_history: false  # optional: true also adds the test to the call history
   snapshot_url: "https://picsum.photos/640/480"  # optional
   vignette_url: "https://picsum.photos/160/120"  # optional
 ```
@@ -269,7 +282,7 @@ data:
 | Problem | Cause | Solution |
 |---|---|---|
 | WebSocket errors at startup | Normal during first connection attempts | Wait 1-2 minutes, the integration retries automatically |
-| Delayed call notifications | WebSocket was disconnected | Check debug logs; the watchdog should reconnect within 10 minutes |
+| Delayed call notifications | WebSocket was disconnected | The integration notices within about two minutes and reconnects. If it keeps happening, check the debug logs |
 | Authentication failed | Wrong credentials or expired token | Re-enter credentials in the integration settings |
 | No entities created | Modules not found in topology | Check that your intercom appears in the Home + Security app |
 
@@ -296,9 +309,8 @@ Add `https://github.com/k-the-hidden-hero/bticino_ha_extras` to HACS as a custom
 The companion card can restore incoming-call controls when opened during a ring.
 Each external unit's call binary sensor is the source of ringing state. Its
 `ringing` attribute contains the current call's public `session_id`, `snapshot_url`,
-and `vignette_url` when available, and is `null` when ringing stops. These fields
-are separate from the historical call attributes. The card reads normal HA state
-updates, including for non-admin users; no browser clock or extra query is needed.
+and `vignette_url` when available, and is `null` when ringing stops. The card
+reads normal HA state updates, including for non-admin users; no browser clock or extra query is needed.
 Update both the integration and card, restart HA, and refresh the dashboard.
 
 ```yaml
