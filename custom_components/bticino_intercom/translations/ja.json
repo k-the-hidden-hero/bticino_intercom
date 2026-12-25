@@ -3,12 +3,34 @@
     "step": {
       "user": {
         "title": "BTicinoアカウント認証情報",
-        "description": "Netatmo/BTicinoアカウントの認証情報とAPIキーを入力してください。",
+        "description": "Netatmo/BTicinoアカウントの認証情報を入力してください。",
         "data": {
           "username": "ユーザー名（メールアドレス）",
-          "password": "パスワード",
-          "client_id": "クライアントID（APIキー）",
-          "client_secret": "クライアントシークレット"
+          "password": "パスワード"
+        }
+      },
+      "reauth_confirm": {
+        "title": "BTicinoの再認証",
+        "description": "{username}の認証情報の有効期限が切れました。パスワードを入力してください。",
+        "data": {
+          "password": "パスワード"
+        }
+      },
+      "select_home": {
+        "title": "BTicinoの家を選択",
+        "description": "アカウントに複数の家が見つかりました。追加する家を選択してください。",
+        "data": {
+          "home_id": "家"
+        }
+      },
+      "init_options": {
+        "title": "BTicinoオプション",
+        "description": "これらは後から統合のオプションで変更できます。",
+        "data": {
+          "light_as_lock": "照明リレーをロックとして使用（代替設定）",
+          "history_enabled": "通話履歴を保存（スナップショットとサムネイルをディスクに保存）",
+          "history_retention_days": "通話を保存する日数",
+          "history_max_events": "保存する通話の最大件数"
         }
       }
     },
@@ -18,39 +40,43 @@
       "unknown": "不明なエラーが発生しました。"
     },
     "abort": {
-      "already_configured": "アカウントは既に設定されています。"
+      "already_configured": "アカウントは既に設定されています。",
+      "no_homes_found": "このBTicinoアカウントには家が見つかりませんでした。",
+      "reauth_successful": "再認証に成功しました"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "BTicino照明オプション",
-        "description": "BTicino照明の動作を設定",
+        "title": "BTicinoオプション",
+        "description": "BTicino統合の動作を設定します",
         "data": {
-          "light_as_lock": "照明リレーをロックとして使用（代替設定）"
+          "light_as_lock": "照明リレーをロックとして使用（代替設定）",
+          "history_enabled": "通話履歴を保存（スナップショットとサムネイルをディスクに保存）",
+          "history_retention_days": "通話を保存する日数",
+          "history_max_events": "保存する通話の最大件数"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "接続できません。後でもう一度お試しください。"
-    },
-    "error": {
-      "cannot_connect": "接続できません。後でもう一度お試しください。"
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "外部ドア"
-      },
-      "internal_door": {
-         "name": "内部ドア"
+    "select": {
+      "do_not_disturb": {
+        "name": "おやすみモード",
+        "state": {
+          "ringtone_on": "着信音オン",
+          "temporarily_muted": "一時的に消音",
+          "always_muted": "常に消音"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "{name}がどのブリッジに接続されているかをインターホンが通知しなかったため、コマンドを送信できません。"
     },
-     "binary_sensor": {
-       "call": {
-         "name": "通話"
-       }
-     }
+    "command_failed": {
+      "message": "{name}：インターホンがコマンドを実行しませんでした。{error}"
+    }
   }
 }

@@ -9,11 +9,28 @@
           "password": "Mot de passe"
         }
       },
+      "reauth_confirm": {
+        "title": "Réauthentifier BTicino",
+        "description": "Les identifiants de {username} ont expiré. Veuillez saisir votre mot de passe.",
+        "data": {
+          "password": "Mot de passe"
+        }
+      },
       "select_home": {
         "title": "Sélectionner la maison BTicino",
         "description": "Plusieurs maisons ont été trouvées pour votre compte. Veuillez sélectionner la maison que vous souhaitez ajouter.",
         "data": {
           "home_id": "Maison"
+        }
+      },
+      "init_options": {
+        "title": "Options BTicino",
+        "description": "Vous pourrez les modifier plus tard dans les options de l'intégration.",
+        "data": {
+          "light_as_lock": "Utiliser le relais d'éclairage comme serrure (configuration alternative)",
+          "history_enabled": "Enregistrer l'historique des appels (instantanés et vignettes sur le disque)",
+          "history_retention_days": "Nombre de jours de conservation des appels",
+          "history_max_events": "Nombre maximal d'appels enregistrés"
         }
       }
     },
@@ -24,44 +41,42 @@
     },
     "abort": {
       "already_configured": "Le compte est déjà configuré.",
-      "no_homes_found": "Aucune maison trouvée pour ce compte BTicino."
+      "no_homes_found": "Aucune maison trouvée pour ce compte BTicino.",
+      "reauth_successful": "La réauthentification a réussi"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Options d'éclairage BTicino",
-        "description": "Configurez le comportement de votre éclairage BTicino",
+        "title": "Options BTicino",
+        "description": "Configurez le comportement de l'intégration BTicino",
         "data": {
-          "light_as_lock": "Utiliser le relais d'éclairage comme serrure (configuration alternative)"
+          "light_as_lock": "Utiliser le relais d'éclairage comme serrure (configuration alternative)",
+          "history_enabled": "Enregistrer l'historique des appels (instantanés et vignettes sur le disque)",
+          "history_retention_days": "Nombre de jours de conservation des appels",
+          "history_max_events": "Nombre maximal d'appels enregistrés"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Impossible de se connecter, veuillez réessayer plus tard."
-    },
-    "error": {
-      "cannot_connect": "Impossible de se connecter, veuillez réessayer plus tard."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Porte extérieure"
-      },
-      "internal_door": {
-        "name": "Porte intérieure"
+    "select": {
+      "do_not_disturb": {
+        "name": "Ne pas déranger",
+        "state": {
+          "ringtone_on": "Sonnerie activée",
+          "temporarily_muted": "Silencieux temporaire",
+          "always_muted": "Toujours silencieux"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "L'interphone n'a pas indiqué à quel bridge {name} est relié : la commande ne peut pas être envoyée."
     },
-    "binary_sensor": {
-      "call": {
-        "name": "Appel"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Dernier événement"
-      }
+    "command_failed": {
+      "message": "{name} : l'interphone n'a pas exécuté la commande. {error}"
     }
   }
 }

@@ -9,11 +9,28 @@
           "password": "Palavra-passe"
         }
       },
+      "reauth_confirm": {
+        "title": "Voltar a autenticar BTicino",
+        "description": "As credenciais de {username} expiraram. Introduza a sua palavra-passe.",
+        "data": {
+          "password": "Palavra-passe"
+        }
+      },
       "select_home": {
         "title": "Selecionar casa BTicino",
         "description": "Foram encontradas várias casas para a sua conta. Selecione a casa que deseja adicionar.",
         "data": {
           "home_id": "Casa"
+        }
+      },
+      "init_options": {
+        "title": "Opções BTicino",
+        "description": "Pode alterá-las mais tarde nas opções da integração.",
+        "data": {
+          "light_as_lock": "Usar relé de iluminação como fechadura (configuração alternativa)",
+          "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
+          "history_retention_days": "Dias de conservação das chamadas",
+          "history_max_events": "Número máximo de chamadas guardadas"
         }
       }
     },
@@ -24,44 +41,42 @@
     },
     "abort": {
       "already_configured": "A conta já está configurada.",
-      "no_homes_found": "Não foram encontradas casas para esta conta BTicino."
+      "no_homes_found": "Não foram encontradas casas para esta conta BTicino.",
+      "reauth_successful": "A reautenticação foi bem-sucedida"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Opções de iluminação BTicino",
-        "description": "Configure o comportamento da iluminação BTicino",
+        "title": "Opções BTicino",
+        "description": "Configure o comportamento da integração BTicino",
         "data": {
-          "light_as_lock": "Usar relé de iluminação como fechadura (configuração alternativa)"
+          "light_as_lock": "Usar relé de iluminação como fechadura (configuração alternativa)",
+          "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
+          "history_retention_days": "Dias de conservação das chamadas",
+          "history_max_events": "Número máximo de chamadas guardadas"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Não é possível ligar, tente novamente mais tarde."
-    },
-    "error": {
-      "cannot_connect": "Não é possível ligar, tente novamente mais tarde."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Porta exterior"
-      },
-      "internal_door": {
-        "name": "Porta interior"
+    "select": {
+      "do_not_disturb": {
+        "name": "Não incomodar",
+        "state": {
+          "ringtone_on": "Toque ativado",
+          "temporarily_muted": "Silenciado temporariamente",
+          "always_muted": "Sempre silenciado"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "O videoporteiro não indicou a que bridge {name} está ligado, por isso não é possível enviar o comando."
     },
-    "binary_sensor": {
-      "call": {
-        "name": "Chamada"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Último evento"
-      }
+    "command_failed": {
+      "message": "{name}: o videoporteiro não executou o comando. {error}"
     }
   }
 }

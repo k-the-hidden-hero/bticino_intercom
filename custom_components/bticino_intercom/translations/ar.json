@@ -3,12 +3,34 @@
     "step": {
       "user": {
         "title": "بيانات اعتماد حساب BTicino",
-        "description": "أدخل بيانات اعتماد حساب Netatmo/BTicino ومفاتيح API.",
+        "description": "أدخل بيانات اعتماد حساب Netatmo/BTicino.",
         "data": {
           "username": "اسم المستخدم (البريد الإلكتروني)",
-          "password": "كلمة المرور",
-          "client_id": "معرف العميل (مفتاح API)",
-          "client_secret": "المفتاح السري"
+          "password": "كلمة المرور"
+        }
+      },
+      "reauth_confirm": {
+        "title": "إعادة المصادقة على BTicino",
+        "description": "انتهت صلاحية بيانات اعتماد {username}. يرجى إدخال كلمة المرور.",
+        "data": {
+          "password": "كلمة المرور"
+        }
+      },
+      "select_home": {
+        "title": "اختيار منزل BTicino",
+        "description": "تم العثور على عدة منازل في حسابك. يرجى اختيار المنزل الذي تريد إضافته.",
+        "data": {
+          "home_id": "المنزل"
+        }
+      },
+      "init_options": {
+        "title": "خيارات BTicino",
+        "description": "يمكنك تغييرها لاحقًا من خيارات التكامل.",
+        "data": {
+          "light_as_lock": "استخدام مرحل الإضاءة كقفل (إعداد بديل)",
+          "history_enabled": "حفظ سجل المكالمات (اللقطات والصور المصغرة على القرص)",
+          "history_retention_days": "عدد أيام الاحتفاظ بالمكالمات",
+          "history_max_events": "الحد الأقصى لعدد المكالمات المحفوظة"
         }
       }
     },
@@ -18,39 +40,43 @@
       "unknown": "حدث خطأ غير معروف."
     },
     "abort": {
-      "already_configured": "تم تكوين الحساب بالفعل."
+      "already_configured": "تم تكوين الحساب بالفعل.",
+      "no_homes_found": "لم يتم العثور على أي منزل في حساب BTicino هذا.",
+      "reauth_successful": "تمت إعادة المصادقة بنجاح"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "خيارات إضاءة BTicino",
-        "description": "تكوين سلوك إضاءة BTicino",
+        "title": "خيارات BTicino",
+        "description": "تكوين طريقة عمل تكامل BTicino",
         "data": {
-          "light_as_lock": "استخدام مرحل الإضاءة كقفل (إعداد بديل)"
+          "light_as_lock": "استخدام مرحل الإضاءة كقفل (إعداد بديل)",
+          "history_enabled": "حفظ سجل المكالمات (اللقطات والصور المصغرة على القرص)",
+          "history_retention_days": "عدد أيام الاحتفاظ بالمكالمات",
+          "history_max_events": "الحد الأقصى لعدد المكالمات المحفوظة"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "لا يمكن الاتصال، يرجى المحاولة مرة أخرى لاحقًا."
-    },
-    "error": {
-      "cannot_connect": "لا يمكن الاتصال، يرجى المحاولة مرة أخرى لاحقًا."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "الباب الخارجي"
-      },
-      "internal_door": {
-         "name": "الباب الداخلي"
+    "select": {
+      "do_not_disturb": {
+        "name": "عدم الإزعاج",
+        "state": {
+          "ringtone_on": "الرنين مفعّل",
+          "temporarily_muted": "كتم مؤقت",
+          "always_muted": "كتم دائم"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "لم يحدد جهاز الاتصال الداخلي الجسر المتصل به {name}، لذلك لا يمكن إرسال الأمر."
     },
-     "binary_sensor": {
-       "call": {
-         "name": "مكالمة"
-       }
-     }
+    "command_failed": {
+      "message": "{name}: لم ينفذ جهاز الاتصال الداخلي الأمر. {error}"
+    }
   }
 }

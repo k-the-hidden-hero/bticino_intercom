@@ -9,11 +9,28 @@
           "password": "Passwort"
         }
       },
+      "reauth_confirm": {
+        "title": "BTicino erneut authentifizieren",
+        "description": "Die Anmeldedaten für {username} sind abgelaufen. Bitte geben Sie Ihr Passwort ein.",
+        "data": {
+          "password": "Passwort"
+        }
+      },
       "select_home": {
         "title": "BTicino-Haus auswählen",
         "description": "Für Ihr Konto wurden mehrere Häuser gefunden. Bitte wählen Sie das Haus aus, das Sie hinzufügen möchten.",
         "data": {
           "home_id": "Haus"
+        }
+      },
+      "init_options": {
+        "title": "BTicino-Optionen",
+        "description": "Sie können dies später in den Optionen der Integration ändern.",
+        "data": {
+          "light_as_lock": "Beleuchtungsrelais als Schloss verwenden (alternative Konfiguration)",
+          "history_enabled": "Anrufverlauf speichern (Schnappschüsse und Vorschaubilder auf der Festplatte)",
+          "history_retention_days": "Aufbewahrungsdauer der Anrufe in Tagen",
+          "history_max_events": "Maximale Anzahl gespeicherter Anrufe"
         }
       }
     },
@@ -24,45 +41,25 @@
     },
     "abort": {
       "already_configured": "Konto ist bereits konfiguriert.",
-      "no_homes_found": "Keine Häuser für dieses BTicino-Konto gefunden."
+      "no_homes_found": "Keine Häuser für dieses BTicino-Konto gefunden.",
+      "reauth_successful": "Die erneute Authentifizierung war erfolgreich"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "BTicino-Beleuchtungsoptionen",
-        "description": "Konfigurieren Sie das Verhalten Ihrer BTicino-Beleuchtung",
+        "title": "BTicino-Optionen",
+        "description": "Legen Sie fest, wie sich die BTicino-Integration verhält",
         "data": {
-          "light_as_lock": "Beleuchtungsrelais als Schloss verwenden (alternative Konfiguration)"
+          "light_as_lock": "Beleuchtungsrelais als Schloss verwenden (alternative Konfiguration)",
+          "history_enabled": "Anrufverlauf speichern (Schnappschüsse und Vorschaubilder auf der Festplatte)",
+          "history_retention_days": "Aufbewahrungsdauer der Anrufe in Tagen",
+          "history_max_events": "Maximale Anzahl gespeicherter Anrufe"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "Verbindung nicht möglich, bitte versuchen Sie es später erneut."
-    },
-    "error": {
-      "cannot_connect": "Verbindung nicht möglich, bitte versuchen Sie es später erneut."
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "Außentür"
-      },
-      "internal_door": {
-        "name": "Innentür"
-      }
-    },
-    "binary_sensor": {
-      "call": {
-        "name": "Anruf"
-      }
-    },
-    "sensor": {
-      "last_event": {
-        "name": "Letztes Ereignis"
-      }
-    },
     "select": {
       "do_not_disturb": {
         "name": "Nicht stören",
@@ -72,6 +69,14 @@
           "always_muted": "Immer lautlos"
         }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "Die Sprechanlage hat nicht mitgeteilt, mit welcher Bridge {name} verbunden ist. Der Befehl kann daher nicht gesendet werden."
+    },
+    "command_failed": {
+      "message": "{name}: Die Sprechanlage hat den Befehl nicht ausgeführt. {error}"
     }
   }
 }

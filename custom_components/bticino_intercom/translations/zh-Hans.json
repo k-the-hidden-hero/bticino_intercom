@@ -3,12 +3,34 @@
     "step": {
       "user": {
         "title": "BTicino账户凭据",
-        "description": "输入您的Netatmo/BTicino账户凭据和API密钥。",
+        "description": "输入您的Netatmo/BTicino账户凭据。",
         "data": {
           "username": "用户名（电子邮件）",
-          "password": "密码",
-          "client_id": "客户端ID（API密钥）",
-          "client_secret": "客户端密钥"
+          "password": "密码"
+        }
+      },
+      "reauth_confirm": {
+        "title": "重新验证BTicino",
+        "description": "{username}的凭据已过期。请输入密码。",
+        "data": {
+          "password": "密码"
+        }
+      },
+      "select_home": {
+        "title": "选择BTicino住宅",
+        "description": "您的账户中有多个住宅。请选择要添加的住宅。",
+        "data": {
+          "home_id": "住宅"
+        }
+      },
+      "init_options": {
+        "title": "BTicino选项",
+        "description": "以后可以在集成的选项中更改这些设置。",
+        "data": {
+          "light_as_lock": "使用照明继电器作为锁（替代设置）",
+          "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
+          "history_retention_days": "通话保留天数",
+          "history_max_events": "保存通话的最大数量"
         }
       }
     },
@@ -18,39 +40,43 @@
       "unknown": "发生未知错误。"
     },
     "abort": {
-      "already_configured": "账户已配置。"
+      "already_configured": "账户已配置。",
+      "no_homes_found": "此BTicino账户中未找到住宅。",
+      "reauth_successful": "重新验证成功"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "BTicino照明选项",
-        "description": "配置BTicino照明的行为",
+        "title": "BTicino选项",
+        "description": "配置BTicino集成的运行方式",
         "data": {
-          "light_as_lock": "使用照明继电器作为锁（替代设置）"
+          "light_as_lock": "使用照明继电器作为锁（替代设置）",
+          "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
+          "history_retention_days": "通话保留天数",
+          "history_max_events": "保存通话的最大数量"
         }
       }
-    },
-    "abort": {
-      "cannot_connect": "无法连接，请稍后重试。"
-    },
-    "error": {
-      "cannot_connect": "无法连接，请稍后重试。"
     }
   },
   "entity": {
-    "lock": {
-      "external_door": {
-        "name": "外门"
-      },
-      "internal_door": {
-         "name": "内门"
+    "select": {
+      "do_not_disturb": {
+        "name": "勿扰",
+        "state": {
+          "ringtone_on": "铃声开启",
+          "temporarily_muted": "暂时静音",
+          "always_muted": "始终静音"
+        }
       }
+    }
+  },
+  "exceptions": {
+    "bridge_not_found": {
+      "message": "对讲机未说明{name}连接到哪个网桥，因此无法发送命令。"
     },
-     "binary_sensor": {
-       "call": {
-         "name": "呼叫"
-       }
-     }
+    "command_failed": {
+      "message": "{name}：对讲机未执行该命令。{error}"
+    }
   }
 }
