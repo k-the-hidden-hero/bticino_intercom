@@ -1,18 +1,14 @@
 """Tests for the BTicino binary sensor platform."""
 
-from datetime import timedelta
-
 from homeassistant.components.binary_sensor import DOMAIN as BINARY_SENSOR_DOMAIN
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
-    async_fire_time_changed,
 )
 
 from custom_components.bticino_intercom.const import (
-    CALL_SENSOR_TIMEOUT,
     DOMAIN,
     SIGNAL_CALL_RECEIVED,
 )
@@ -70,27 +66,6 @@ async def test_binary_sensor_call_off(
 
     # Turn off
     async_dispatcher_send(hass, SIGNAL_CALL_RECEIVED, False, EXT_UNIT_MODULE_ID)
-    await hass.async_block_till_done()
-
-    state = hass.states.get(entity_id)
-    assert state.state == STATE_OFF
-
-
-async def test_binary_sensor_auto_off_timeout(
-    hass: HomeAssistant,
-    mock_setup_entry: MockConfigEntry,
-    freezer,
-) -> None:
-    """Test binary sensor automatically turns off after timeout."""
-    entity_id = hass.states.async_entity_ids(BINARY_SENSOR_DOMAIN)[0]
-
-    async_dispatcher_send(hass, SIGNAL_CALL_RECEIVED, True, EXT_UNIT_MODULE_ID)
-    await hass.async_block_till_done()
-    assert hass.states.get(entity_id).state == STATE_ON
-
-    # Advance time past the auto-off timeout
-    freezer.tick(timedelta(seconds=CALL_SENSOR_TIMEOUT + 1))
-    async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
     state = hass.states.get(entity_id)

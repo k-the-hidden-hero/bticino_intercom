@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -126,11 +127,11 @@ def mock_events_history() -> list[dict[str, Any]]:
 
 
 @pytest.fixture
-def coordinator(
+async def coordinator(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_modules_data: dict[str, Any],
-) -> BticinoIntercomCoordinator:
+) -> AsyncGenerator[BticinoIntercomCoordinator]:
     """Create a coordinator with pre-populated module data."""
     mock_config_entry.add_to_hass(hass)
 
@@ -154,7 +155,8 @@ def coordinator(
     coord._main_device_id = BRIDGE_MAC
     coord._home_name = "MyHome"
 
-    return coord
+    yield coord
+    await coord.async_shutdown()
 
 
 # --- WebSocket event fixtures (from real captured data) ---
@@ -277,7 +279,7 @@ def ws_accepted_call() -> dict[str, Any]:
             "camera_id": BRIDGE_MAC,
             "event_id": "69ca7a5fa249cd0e436e9bc4",
             "subevent_id": "69ca7a69b130821bfe0d2516",
-            "session_id": "f26a5d46-9670-45f7-98b9-c2362c0729d7",
+            "session_id": SESSION_ID,
         },
     }
 
@@ -557,3 +559,13 @@ async def mock_setup_entry_eos(
         mock_websocket_client,
         mock_signaling_client,
     )
+
+
+def set_call(coordinator, call: dict) -> None:
+    """Put a call in progress on a unit, without the pushes that would open it."""
+    coordinator._active_calls = {call["module_id"]: call}
+
+
+def session_handler(mock: AsyncMock):
+    """Return the handler the camera gave with its last offer or answer."""
+    return mock.await_args.kwargs["handler"]

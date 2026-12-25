@@ -3,11 +3,10 @@
 import asyncio
 import logging
 import re
-from collections import deque
-from contextlib import suppress
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from uuid import uuid4
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.components.camera.webrtc import (
@@ -23,7 +22,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import utc_from_timestamp, utcnow
-from pybticino import AsyncAccount, PyBticinoException, SignalingClient
+from pybticino import AsyncAccount, PyBticinoException, SessionHandler, SignalingClient
 from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
 
 try:  # Home Assistant 2026.11 and later
@@ -55,10 +54,31 @@ CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
 # media connection. Some devices (#137) and clients never report one of them.
 INCOMING_CALL_WAIT_SECONDS = 5
 
-# Sessions this camera terminated, remembered so the device's own terminate for
-# one of them, arriving after the next offer went out, is not taken for the new
-# session's. A few are enough: they are only ever the last ones closed.
-ENDED_SESSIONS_REMEMBERED = 4
+
+@dataclass
+class _Viewer:
+    """A browser stream, and the device's session behind it."""
+
+    session_id: str
+    send_message: WebRTCSendMessage
+    # The call this stream answers; None for a live view.
+    call: dict[str, Any] | None = None
+    # Known once the device's side exists; a closed viewer gives it back.
+    device_session: str | None = None
+    # ICE candidates wait until the device can take them.
+    ready: bool = False
+    pending_candidates: list[RTCIceCandidateInit] = field(default_factory=list)
+    candidate_mlines: dict[int, int] | None = None
+    # Set when the browser reports that its media connection is up.
+    connected: asyncio.Event = field(default_factory=asyncio.Event)
+    # What is still to come: the answer watchdog, or the unmute.
+    task: asyncio.Task | None = None
+
+    def cancel_task(self) -> None:
+        """Stop waiting for whatever was still to come."""
+        if self.task is not None and self.task is not asyncio.current_task():
+            self.task.cancel()
+        self.task = None
 
 
 async def async_setup_entry(
@@ -348,25 +368,11 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._attr_unique_id = f"{coordinator.entry.entry_id}_webrtc_{module_id}"
         self._attr_name = module_name
         self._turn_servers: list[RTCIceServer] = []
-        # Buffer for ICE candidates that arrive before session is ready
-        self._pending_candidates: list[RTCIceCandidateInit] = []
-        self._incoming_candidate_mlines: dict[int, int] | None = None
-        self._session_ready = False
-        # The browser stream this camera currently serves, and the signaling
-        # session the device opened for it. One camera serves one stream: a
-        # new offer releases the previous session (_release_stale_session).
-        self._ha_session_id: str | None = None
-        self._browser_connected = asyncio.Event()
-        self._signaling_session_id: str | None = None
-        self._ended_sessions: deque[str] = deque(maxlen=ENDED_SESSIONS_REMEMBERED)
-        # Terminate started by close_webrtc_session; the next offer waits for
-        # it, so the device has its peer slot back before being asked again.
-        self._pending_terminate: asyncio.Task | None = None
-        # Incoming call already answered: the device's offer cannot be reused.
-        self._answered_call_session: str | None = None
-        # Watchdog that frees the device peer slot when no answer ever arrives
-        self._answer_watchdog: asyncio.Task | None = None
-        self._unmute_task: asyncio.Task | None = None
+        # The device streams to one client at a time, so a camera has one viewer.
+        self._viewer: _Viewer | None = None
+        # Terminates on their way; the next offer waits for them, so the device
+        # has its peer slot back before being asked again.
+        self._terminates: set[asyncio.Task] = set()
         self._poster_event_id: str | None = None
         self._poster_bytes: bytes | None = None
 
@@ -844,87 +850,61 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             shared[source_transport] = target_transport
         return {index: shared[transport] for index, transport in source.items() if transport in shared}
 
-    async def _send_browser_candidate(self, candidate: RTCIceCandidateInit) -> None:
+    @classmethod
+    def _wants_to_talk(cls, offer_sdp: str) -> bool:
+        """Whether an offer comes from somebody answering, and not just watching.
+
+        The BTicino cards always offer audio both ways, with silence when there
+        is no microphone, and Home Assistant's own player does it once its talk
+        button is pressed. A player that only watches offers ``recvonly``.
+        """
+        _session, sections = cls._split_sdp_sections(offer_sdp)
+        # An audio section without a direction goes both ways (RFC 3264).
+        one_way = {"a=recvonly", "a=sendonly", "a=inactive"}
+        return any(section[0].startswith("m=audio") and one_way.isdisjoint(section) for section in sections)
+
+    async def _send_browser_candidate(self, viewer: _Viewer, candidate: RTCIceCandidateInit) -> None:
         """Translate browser m-line indexes when answering a device offer."""
         index = candidate.sdp_m_line_index or 0
-        if self._incoming_candidate_mlines is not None:
-            if index not in self._incoming_candidate_mlines:
+        if viewer.candidate_mlines is not None:
+            if index not in viewer.candidate_mlines:
                 return  # No device transport for a rejected/omitted section.
-            index = self._incoming_candidate_mlines[index]
+            index = viewer.candidate_mlines[index]
         await self._signaling.send_candidate(
             candidate=candidate.candidate,
             sdp_m_line_index=index,
-            session_id=self._signaling_session_id,
+            session_id=viewer.device_session,
         )
 
-    async def _flush_pending_candidates(self) -> None:
-        """Send all buffered ICE candidates now that the session is ready."""
-        if not self._pending_candidates:
-            return
-        _LOGGER.debug("Flushing %d buffered ICE candidates", len(self._pending_candidates))
-        for candidate in self._pending_candidates:
-            await self._send_browser_candidate(candidate)
-        self._pending_candidates.clear()
+    async def _start_candidates(self, viewer: _Viewer) -> None:
+        """Send the ICE candidates buffered until the device could take them."""
+        viewer.ready = True
+        pending, viewer.pending_candidates = viewer.pending_candidates, []
+        for candidate in pending:
+            await self._send_browser_candidate(viewer, candidate)
 
-    def _is_foreign_session(self, sig_session_id: str | None) -> bool:
-        """Return True if a signaling message belongs to another session.
-
-        The shared client delivers every session's messages to the callbacks of
-        the latest offer, so a late terminate for the session this camera just
-        closed would otherwise end the stream that replaced it.
-        """
-        if not sig_session_id:
-            return False
-        if sig_session_id in self._ended_sessions:
-            return True
-        return self._signaling_session_id is not None and sig_session_id != self._signaling_session_id
-
-    async def _terminate(self, sig_session_id: str) -> None:
-        """Terminate one of this camera's signaling sessions."""
-        self._ended_sessions.append(sig_session_id)
+    async def _terminate(self, device_session: str) -> None:
+        """Give a session's peer slot back to the device."""
         try:
-            await self._signaling.send_terminate(sig_session_id)
+            await self._signaling.send_terminate(device_session)
         except Exception as err:
-            _LOGGER.debug("Terminate for session %s failed: %s", sig_session_id, err)
+            _LOGGER.debug("Terminate for session %s failed: %s", device_session, err)
 
-    async def _await_pending_terminate(self) -> None:
-        """Wait for the terminate a previous close started, if it is still running.
+    async def _async_finish_terminates(self) -> None:
+        """Wait for the terminates of the streams closed so far."""
+        if self._terminates:
+            await asyncio.wait(self._terminates)
 
-        Every offer that arrives meanwhile waits for it, and the wait is
-        shielded: an offer cancelled while waiting must not cancel the
-        terminate and leak the slot.
-        """
-        task = self._pending_terminate
-        if task is not None and not task.done():
-            await asyncio.shield(task)
-
-    async def async_handle_web_rtc_offer(self, offer_sdp: str) -> str | None:
-        """Handle a sync WebRTC offer (used by go2rtc proxy).
-
-        go2rtc uses the older sync protocol: send offer, get answer string back.
-        This wraps our async implementation by collecting the answer via an Event.
-        """
-        answer_event = asyncio.Event()
-        answer_sdp: list[str] = []
-
-        def collect_message(msg: WebRTCAnswer | WebRTCCandidate | WebRTCError) -> None:
-            if isinstance(msg, WebRTCAnswer):
-                answer_sdp.append(msg.answer)
-                answer_event.set()
-            elif isinstance(msg, WebRTCError):
-                _LOGGER.warning("go2rtc sync offer error: %s", msg.message)
-                answer_event.set()
-
-        # A distinct id per offer, so a newer go2rtc offer supersedes this one.
-        await self.async_handle_async_webrtc_offer(offer_sdp, f"go2rtc-{uuid4().hex}", collect_message)
-
+    async def _async_connect_signaling(self) -> None:
+        """Open the signaling connection, and make sure that somebody answers on it."""
+        await self._signaling.ensure_connected()
         try:
-            await asyncio.wait_for(answer_event.wait(), timeout=30)
-        except TimeoutError:
-            _LOGGER.error("Timeout waiting for WebRTC answer (go2rtc sync)")
-            return None
-
-        return answer_sdp[0] if answer_sdp else None
+            await self._signaling.resubscribe()
+        except PyBticinoException:
+            if self._signaling.is_connected:
+                raise
+            # It looked open and was dead: this opens a new one.
+            await self._signaling.ensure_connected()
 
     async def async_handle_async_webrtc_offer(
         self,
@@ -934,263 +914,182 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
     ) -> None:
         """Handle a WebRTC offer from the HA frontend.
 
-        Sends the browser's SDP offer to the BTicino device via the signaling
-        WebSocket. The device responds with an SDP answer (or a terminate error
-        if it's not accepting connections).
+        The device streams to one client at a time. While it rings, the video
+        belongs to whoever answers: the cloud stops the ringing of every other
+        client as soon as one takes the call, even just to look (#72). So a
+        player that only watches is refused until the ring is over, and the
+        visitor's photo is what everybody gets meanwhile.
         """
         device_id = self.coordinator.main_device_id
         if not device_id:
             send_message(WebRTCError(code="no_device", message="No bridge device found"))
             return
 
-        self._ha_session_id = session_id
-        self._browser_connected = asyncio.Event()
-        self._cancel_unmute_task()
-        self._session_ready = False
-        self._incoming_candidate_mlines = None
-        self._pending_candidates.clear()
-        # Keep the browser's own offer: the answer we hand back has to line up
-        # with it, not with the rewritten copy we send to the device.
-        browser_offer_sdp = offer_sdp
+        call = self.coordinator.answerable_call(self._module_id)
+        if call and not self._wants_to_talk(offer_sdp):
+            send_message(WebRTCError(code="ringing", message="Somebody is at the door: answer to see the video"))
+            return
+        if current := self._viewer:
+            if current.call and self.coordinator.is_open(current.call["session_id"]):
+                send_message(WebRTCError(code="busy", message="The call was answered on another screen"))
+                return
+            self._fail(current, "replaced", "The video was opened on another screen")
 
+        viewer = self._viewer = _Viewer(session_id, send_message, call)
+        if call:
+            self.coordinator.take_call(call["session_id"])
         try:
             # The 2026.11 talk button closes the stream and re-offers at once;
             # the closed session has to be gone before we ask for a new one.
-            await self._await_pending_terminate()
-
-            # Ensure signaling is connected with a fresh token
-            await self._signaling.ensure_connected()
-            await self._signaling.resubscribe()
-
-            if self._ha_session_id != session_id:
-                # A newer offer (or a close) arrived while we were waiting; it
-                # owns the camera now, so this one must not touch the callbacks.
-                return
-
-            incoming_device_to_browser: dict[int, int] | None = None
-
-            # Set up callbacks for this session
-            async def on_answer(sig_session_id: str, sdp: str) -> None:
-                if self._is_foreign_session(sig_session_id):
-                    _LOGGER.debug("Ignoring answer for another session %s", sig_session_id)
-                    return
-                _LOGGER.info("Received answer SDP for session %s", sig_session_id)
-                self._cancel_answer_watchdog()
-                self._signaling_session_id = sig_session_id
-                # Only fix audio direction if we rewrote the offer from recvonly to sendrecv.
-                # If the browser natively sent sendrecv (e.g., two-way audio card),
-                # the answer's sendrecv is correct and must not be downgraded.
-                if audio_was_rewritten:
-                    sdp = self._fix_answer_audio_direction(sdp)
-                # A camera-less target answers without a video section; Chrome
-                # rejects such an answer outright, so restore the shape.
-                sdp = self._align_answer_with_offer(sdp, browser_offer_sdp)
-                send_message(WebRTCAnswer(answer=sdp))
-                # Device has processed our offer and replied — safe to send ICE candidates now
-                self._session_ready = True
-                await self._flush_pending_candidates()
-
-            async def on_candidate(sig_session_id: str, ice: dict) -> None:
-                if self._is_foreign_session(sig_session_id):
-                    return
-                candidate_str = ice.get("candidate", "")
-                sdp_m_line_index = ice.get("sdp_m_line_index", ice.get("sdpMLineIndex", 0)) or 0
-                if incoming_device_to_browser is not None:
-                    if sdp_m_line_index not in incoming_device_to_browser:
-                        return
-                    sdp_m_line_index = incoming_device_to_browser[sdp_m_line_index]
-                _LOGGER.debug("Received remote ICE candidate (m=%d)", sdp_m_line_index)
-                send_message(
-                    WebRTCCandidate(
-                        RTCIceCandidateInit(
-                            candidate=candidate_str,
-                            sdp_m_line_index=sdp_m_line_index,
-                        )
-                    )
-                )
-
-            async def on_event(sig_session_id: str, event_type: str, data: dict) -> None:
-                if self._is_foreign_session(sig_session_id):
-                    _LOGGER.debug("Ignoring %s for another session %s", event_type, sig_session_id)
-                    return
-                error = data.get("data", {}).get("error", {})
-                error_msg = error.get("message", event_type) if error else event_type
-                _LOGGER.warning("Signaling event %s: %s", event_type, error_msg)
-                # The device already dropped the session — no answer is coming.
-                if sig_session_id:
-                    self._ended_sessions.append(sig_session_id)
-                self._cancel_answer_watchdog()
-                self._cancel_unmute_task()
-                send_message(WebRTCError(code=event_type, message=error_msg))
-
-            self._signaling._on_answer = on_answer
-            self._signaling._on_candidate = on_candidate
-            self._signaling._on_event = on_event
-
-            # Enable bidirectional audio — the device only sends real audio when
-            # it sees sendrecv + a local SSRC in the offer (like the mobile app)
-            modified_offer = self._enable_audio_sendrecv(offer_sdp)
-            audio_was_rewritten = modified_offer != offer_sdp
-            offer_sdp = modified_offer
-
-            # Inject synthetic audio SSRC — the device needs a sender endpoint
-            offer_sdp = self._inject_audio_ssrc(offer_sdp)
-
-            # Keep the offer under the firmware's ~8 KB SDP limit. Above it the
-            # device drops off the cloud and reboots instead of answering.
-            offer_sdp = self._filter_video_codecs(offer_sdp)
-            if len(offer_sdp) > 8000:
-                _LOGGER.warning(
-                    "Offer SDP is %d bytes; the device may drop the connection above ~8 KB",
-                    len(offer_sdp),
-                )
-
-            active_call = self.coordinator.active_call
-            answer_call = (
-                active_call
-                if active_call
-                and active_call.get("sdp")
-                and active_call.get("module_id") == self._module_id
-                # Once answered, the device's offer is spent: a stream restarted
-                # by the talk button opens a live view instead.
-                and active_call.get("session_id") != self._answered_call_session
-                else None
-            )
-            if answer_call:
-                # --- Answer mode: respond to the device's incoming call ---
-                call_session = answer_call.get("session_id")
-                # Keep the event for this ring even if our own answer causes
-                # the push coordinator to remove its entry on a rescind.
-                incoming_status = self.coordinator.incoming_call_event(call_session)
-                browser_connected = self._browser_connected
-                _LOGGER.info(
-                    "Answering incoming call (session=%s, device=%s)",
-                    call_session,
-                    device_id,
-                )
-                device_sdp, browser_to_device_media = self._align_incoming_sdp(answer_call["sdp"], browser_offer_sdp)
-                incoming_device_to_browser = self._incoming_ice_indexes(
-                    answer_call["sdp"],
-                    device_sdp,
-                    {device: browser for browser, device in browser_to_device_media.items()},
-                )
-                answer_sdp, device_to_browser_media = self._align_incoming_sdp(offer_sdp, answer_call["sdp"])
-                browser_to_device_ice = self._incoming_ice_indexes(
-                    browser_offer_sdp,
-                    answer_sdp,
-                    {browser: device for device, browser in device_to_browser_media.items()},
-                )
-                answer_sdp = self.convert_offer_to_answer_sdp(answer_sdp)
-                ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
-                if ack and ack.get("error"):
-                    error = ack["error"]
-                    send_message(WebRTCError(code="answer_refused", message=str(error.get("message", error))))
-                    return
-                if self._ha_session_id != session_id:
-                    # Closed while the answer awaited its ack: the device took a
-                    # call nobody is listening to, so hang it up.
-                    await self._terminate(call_session)
-                    return
-                if call_session in self._ended_sessions:
-                    return
-                self._answered_call_session = call_session
-                self.coordinator.mark_call_answered(self._module_id)
-
-                self._incoming_candidate_mlines = browser_to_device_ice
-                # Present the device's offer to the browser with the
-                # complementary DTLS role to the one sent to the device.
-                device_sdp = device_sdp.replace("a=setup:actpass", "a=setup:passive")
-                send_message(WebRTCAnswer(answer=device_sdp))
+            await self._async_finish_terminates()
+            await self._async_connect_signaling()
+            if self._viewer is not viewer:
+                return  # Closed or replaced while we were waiting.
+            if call:
+                await self._async_answer_call(viewer, offer_sdp)
             else:
-                # --- Offer mode: initiate on-demand call ---
-                _LOGGER.info("Sending WebRTC offer to device %s (module=%s)", device_id, self._module_id)
-                # A session left over from a previous view still holds its peer
-                # slot on the device.  Hand it back before asking for a new one,
-                # otherwise the device answers "Max number of peers reached".
-                await self._release_stale_session()
-
-                # Capture the session id from the offer ack right away. The device
-                # may reject the offer ("Max number of peers reached") or the stream
-                # may be torn down before an answer arrives — in both cases on_answer
-                # never fires, so without this self._signaling_session_id would stay
-                # None and close_webrtc_session would have no id to terminate, leaking
-                # the peer on the device until it times out (issue #58 / #60).
-                offer_session_id = await self._signaling.send_offer(
-                    device_id=device_id,
-                    sdp=offer_sdp,
-                    module_id=self._module_id,
-                )
-                if self._ha_session_id != session_id:
-                    # The stream was closed or replaced while the offer awaited
-                    # its ack: nobody will use this session, give it back.
-                    if offer_session_id:
-                        await self._terminate(offer_session_id)
-                    return
-                if offer_session_id:
-                    self._signaling_session_id = offer_session_id
-                    self._arm_answer_watchdog(offer_session_id, send_message)
-
-            # In answer mode, we're ready immediately (no on_answer callback expected).
-            # In offer mode, on_answer handles this when the device responds.
-            if answer_call:
-                self._signaling_session_id = answer_call.get("session_id")
-                self._session_ready = True
-                await self._flush_pending_candidates()
-                if self._ha_session_id != session_id:
-                    return
-                self._unmute_task = self.hass.async_create_background_task(
-                    self._async_unmute_answered_call(
-                        self._signaling_session_id, session_id, incoming_status, browser_connected
-                    ),
-                    f"{DOMAIN} unmute {self._signaling_session_id}",
-                )
-
+                await self._async_open_live_view(viewer, offer_sdp, device_id)
         except Exception as err:
-            _LOGGER.exception("Failed to handle WebRTC offer")
-            send_message(WebRTCError(code="offer_failed", message=str(err)))
+            if self._viewer is not viewer:
+                return
+            _LOGGER.warning("Failed to handle WebRTC offer: %s", err, exc_info=not isinstance(err, PyBticinoException))
+            self._fail(viewer, "offer_failed", str(err))
 
-    async def _release_stale_session(self) -> None:
-        """Terminate a session this camera left behind on an earlier attempt.
+    def _prepare_offer(self, offer_sdp: str) -> str:
+        """Adapt the browser's offer to what the device's firmware needs."""
+        # The device only sends real audio when it sees sendrecv + a local SSRC
+        # in the offer (like the mobile app).
+        offer_sdp = self._inject_audio_ssrc(self._enable_audio_sendrecv(offer_sdp))
+        # Keep the offer under the firmware's ~8 KB SDP limit. Above it the
+        # device drops off the cloud and reboots instead of answering.
+        offer_sdp = self._filter_video_codecs(offer_sdp)
+        if len(offer_sdp) > 8000:
+            _LOGGER.warning(
+                "Offer SDP is %d bytes; the device may drop the connection above ~8 KB",
+                len(offer_sdp),
+            )
+        return offer_sdp
 
-        A view that ended without a clean terminate (device reboot, rejected
-        offer, browser closed mid-handshake) still holds its peer slot on the
-        device.  Clicking the same camera again then hits "Max number of peers
-        reached" instead of reusing the slot we already own.
+    def _session_handler(
+        self,
+        viewer: _Viewer,
+        on_answer: Callable[[str, str], Awaitable[None]] | None = None,
+        candidate_mlines: dict[int, int] | None = None,
+    ) -> SessionHandler:
+        """Return what the signaling client calls with the messages of one session."""
 
-        Only this camera's own session is released — the shared SignalingClient
-        also tracks other cameras' sessions, which may still be streaming.
-        """
-        if self.coordinator.active_call:
-            # The device is on a call — that session is in use, not stale.
+        async def on_candidate(_device_session: str, ice: dict) -> None:
+            index = ice.get("sdp_m_line_index", ice.get("sdpMLineIndex", 0)) or 0
+            if candidate_mlines is not None:
+                if index not in candidate_mlines:
+                    return
+                index = candidate_mlines[index]
+            if self._viewer is viewer:
+                viewer.send_message(
+                    WebRTCCandidate(RTCIceCandidateInit(candidate=ice.get("candidate", ""), sdp_m_line_index=index))
+                )
+
+        async def on_event(device_session: str, event_type: str, data: dict) -> None:
+            if self._viewer is not viewer:
+                return
+            message = (data.get("data", {}).get("error") or {}).get("message", event_type)
+            _LOGGER.warning("Signaling event %s: %s", event_type, message)
+            viewer.device_session = device_session
+            self._fail(viewer, event_type, message)
+
+        return SessionHandler(on_answer=on_answer, on_candidate=on_candidate, on_event=on_event)
+
+    async def _async_open_live_view(self, viewer: _Viewer, offer_sdp: str, device_id: str) -> None:
+        """Ask the device for its video."""
+
+        async def on_answer(device_session: str, sdp: str) -> None:
+            if self._viewer is not viewer:
+                return
+            _LOGGER.info("Received answer SDP for session %s", device_session)
+            viewer.device_session = device_session
+            viewer.cancel_task()
+            if not self._wants_to_talk(offer_sdp):
+                # We asked for sendrecv on behalf of a player that only listens.
+                sdp = self._fix_answer_audio_direction(sdp)
+            # A camera-less target answers without a video section; Chrome
+            # rejects such an answer outright, so restore the shape.
+            viewer.send_message(WebRTCAnswer(answer=self._align_answer_with_offer(sdp, offer_sdp)))
+            # Device has processed our offer and replied — safe to send ICE candidates now
+            await self._start_candidates(viewer)
+
+        _LOGGER.info("Sending WebRTC offer to device %s (module=%s)", device_id, self._module_id)
+        device_session = await self._signaling.send_offer(
+            device_id=device_id,
+            sdp=self._prepare_offer(offer_sdp),
+            module_id=self._module_id,
+            handler=self._session_handler(viewer, on_answer),
+        )
+        if self._viewer is not viewer:
+            # Closed or replaced while the offer awaited its ack: nobody will
+            # use this session, give it back (#58, #60).
+            if viewer.device_session is None:
+                await self._terminate(device_session)
+            return
+        viewer.device_session = device_session
+        if not viewer.ready:
+            viewer.task = self.hass.async_create_background_task(
+                self._async_answer_watchdog(viewer), f"{DOMAIN} answer watchdog {device_session}"
+            )
+
+    async def _async_answer_call(self, viewer: _Viewer, offer_sdp: str) -> None:
+        """Answer the device's own offer: the call it is ringing for."""
+        call_session = viewer.call["session_id"]
+        device_offer = viewer.call["sdp"]
+        if not self.coordinator.is_open(call_session):
+            self._fail(viewer, "call_ended", "The call is over")
+            return
+        # Keep the event for this ring even if our own answer causes the push
+        # coordinator to remove its entry.
+        incoming_status = self.coordinator.incoming_call_event(call_session)
+        _LOGGER.info("Answering incoming call (session=%s, module=%s)", call_session, self._module_id)
+
+        device_sdp, browser_to_device_media = self._align_incoming_sdp(device_offer, offer_sdp)
+        answer_sdp, device_to_browser_media = self._align_incoming_sdp(self._prepare_offer(offer_sdp), device_offer)
+        device_to_browser_ice = self._incoming_ice_indexes(
+            device_offer, device_sdp, {device: browser for browser, device in browser_to_device_media.items()}
+        )
+        browser_to_device_ice = self._incoming_ice_indexes(
+            offer_sdp, answer_sdp, {browser: device for device, browser in device_to_browser_media.items()}
+        )
+
+        viewer.device_session = call_session
+        try:
+            ack = await self._signaling.send_answer(
+                self.convert_offer_to_answer_sdp(answer_sdp),
+                session_id=call_session,
+                handler=self._session_handler(viewer, candidate_mlines=device_to_browser_ice),
+            )
+        except PyBticinoException:
+            viewer.device_session = None  # Not answered: another screen can try.
+            raise
+        if self._viewer is not viewer:
+            return  # Closed while the answer awaited its ack, and hung up by that.
+        if error := (ack or {}).get("error"):
+            viewer.device_session = None
+            self._fail(viewer, "answer_refused", str(error.get("message", error)))
             return
 
-        stale_session = self._signaling_session_id
-        if not stale_session:
-            return
-
-        _LOGGER.debug("Releasing stale signaling session %s before new offer", stale_session)
-        self._signaling_session_id = None
-        await self._terminate(stale_session)
-
-    @callback
-    def _arm_answer_watchdog(self, session_id: str, send_message: WebRTCSendMessage) -> None:
-        """Start the no-answer watchdog for an offer that was just acked."""
-        self._cancel_answer_watchdog()
-        self._answer_watchdog = self.hass.async_create_task(self._async_answer_watchdog(session_id, send_message))
-
-    @callback
-    def _cancel_answer_watchdog(self) -> None:
-        """Stop the no-answer watchdog."""
-        if self._answer_watchdog is not None and not self._answer_watchdog.done():
-            self._answer_watchdog.cancel()
-        self._answer_watchdog = None
+        viewer.candidate_mlines = browser_to_device_ice
+        # Present the device's offer to the browser with the complementary DTLS
+        # role to the one sent to the device.
+        viewer.send_message(WebRTCAnswer(answer=device_sdp.replace("a=setup:actpass", "a=setup:passive")))
+        await self._start_candidates(viewer)
+        if self._viewer is viewer:
+            viewer.task = self.hass.async_create_background_task(
+                self._async_unmute_answered_call(viewer, incoming_status), f"{DOMAIN} unmute {call_session}"
+            )
 
     @property
     def answer_timeout(self) -> float:
         """Seconds to wait for the device answer before releasing the peer slot."""
         return ANSWER_TIMEOUT_SECONDS if self._answer_timeout is None else self._answer_timeout
 
-    async def _async_answer_watchdog(self, session_id: str, send_message: WebRTCSendMessage) -> None:
+    async def _async_answer_watchdog(self, viewer: _Viewer) -> None:
         """Terminate the session if the device never answers the offer.
 
         The frontend can keep a failed stream open indefinitely, and the card
@@ -1203,50 +1102,24 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         the monitor — cutting that short hangs up a call that was going fine.
         """
         timeout = self.answer_timeout
-        try:
-            await asyncio.sleep(timeout)
-        except asyncio.CancelledError:
-            return
-
-        if self._session_ready or self._signaling_session_id != session_id:
-            return
-
+        await asyncio.sleep(timeout)
         _LOGGER.warning(
             "No SDP answer for session %s after %ss (module=%s); terminating to free the device peer slot",
-            session_id,
+            viewer.device_session,
             timeout,
             self._module_id,
         )
-        with suppress(Exception):
-            send_message(
-                WebRTCError(
-                    code="no_answer",
-                    message=f"Device did not answer within {timeout}s",
-                )
-            )
-        self._signaling_session_id = None
-        await self._terminate(session_id)
+        self._fail(viewer, "no_answer", f"Device did not answer within {timeout}s")
 
     @callback
     def async_webrtc_connected(self, session_id: str) -> None:
         """Record media readiness reported by the current browser session."""
-        if self._ha_session_id == session_id and not self._browser_connected.is_set():
-            self._browser_connected.set()
+        viewer = self._viewer
+        if viewer and viewer.session_id == session_id and not viewer.connected.is_set():
+            viewer.connected.set()
             _LOGGER.info("Browser media connected for session %s", session_id)
 
-    def _cancel_unmute_task(self) -> None:
-        """Cancel the unmute waiting for a stream that is being replaced."""
-        if self._unmute_task is not None:
-            self._unmute_task.cancel()
-            self._unmute_task = None
-
-    async def _async_unmute_answered_call(
-        self,
-        session_id: str,
-        browser_session_id: str,
-        incoming_status: asyncio.Event,
-        browser_connected: asyncio.Event,
-    ) -> None:
+    async def _async_unmute_answered_call(self, viewer: _Viewer, incoming_status: asyncio.Event) -> None:
         """Take the call Home Assistant just answered off hold.
 
         Until it gets ``unmute`` the device keeps ringing with its microphone
@@ -1255,31 +1128,32 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         On some installations an early unmute may also be ignored while WebRTC
         media is still connecting. The card reports when its connection is up.
         """
+        call_session = viewer.device_session
         try:
             async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
                 await incoming_status.wait()
-                await browser_connected.wait()
+                await viewer.connected.wait()
         except TimeoutError:
             # Preserve support for bridges without incoming_call and clients
             # which do not report media connectivity.
             _LOGGER.info(
                 "Unmute readiness wait timed out (incoming_call=%s, browser_connected=%s)",
                 incoming_status.is_set(),
-                browser_connected.is_set(),
+                viewer.connected.is_set(),
             )
-        if (
-            self._ha_session_id != browser_session_id
-            or self._signaling_session_id != session_id
-            or session_id in self._ended_sessions
-            or self.coordinator.has_call_status("accepted_call", session_id)
-            or self.coordinator.has_call_status("missed_call", session_id)
-        ):
-            # The stream was replaced or the ring already ended/was accepted.
-            return
+        if not self.coordinator.is_waiting(call_session):
+            return  # The ring ended, or somebody else was quicker.
         try:
-            await self._signaling.send_player("unmute", session_id=session_id)
+            ack = await self._signaling.send_player("unmute", session_id=call_session)
         except PyBticinoException as err:
-            _LOGGER.warning("Could not take call %s off hold: %s", session_id, err)
+            # It may have arrived all the same: the accepted_call push will tell.
+            _LOGGER.warning("Could not take call %s off hold: %s", call_session, err)
+            return
+        if error := (ack or {}).get("error"):
+            _LOGGER.warning("The device refused to take call %s off hold: %s", call_session, error)
+            self._fail(viewer, "unmute_refused", str(error.get("message", error)))
+            return
+        self.coordinator.mark_call_answered(call_session)
 
     async def async_on_webrtc_candidate(self, session_id: str, candidate: RTCIceCandidateInit) -> None:
         """Forward an ICE candidate from the HA frontend to the device.
@@ -1287,14 +1161,13 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         If the signaling session isn't ready yet, buffer the candidate
         and send it once the session is established.
         """
-        if session_id != self._ha_session_id:
-            # A candidate of a stream this camera no longer serves.
-            return
-        if not self._session_ready or not self._signaling_session_id:
-            self._pending_candidates.append(candidate)
-            return
-
-        await self._send_browser_candidate(candidate)
+        viewer = self._viewer
+        if viewer is None or viewer.session_id != session_id:
+            return  # A candidate of a stream this camera no longer serves.
+        if viewer.ready:
+            await self._send_browser_candidate(viewer, candidate)
+        else:
+            viewer.pending_candidates.append(candidate)
 
     @callback
     def _async_get_webrtc_client_configuration(self) -> WebRTCClientConfiguration:
@@ -1323,31 +1196,44 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
 
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
-        """Close the WebRTC session by sending terminate.
+        """Close the stream a frontend no longer shows."""
+        if self._viewer and self._viewer.session_id == session_id:
+            self._close(self._viewer)
+        else:
+            _LOGGER.debug("Ignoring close of superseded WebRTC session %s", session_id)
+
+    @callback
+    def _close(self, viewer: _Viewer) -> None:
+        """Stop serving a viewer and give its peer slot back to the device.
 
         An offer still waiting for its ack has no session id yet; the offer
         path terminates it as soon as the ack arrives (issue #58 / #60).
         """
-        if session_id != self._ha_session_id:
-            # A stream this camera no longer serves: its session was already
-            # released when the newer one started.
-            _LOGGER.debug("Ignoring close of superseded WebRTC session %s", session_id)
-            return
-        signaling_session_id = self._signaling_session_id
-        _LOGGER.info(
-            "Closing WebRTC session for %s (signaling_session=%s)",
-            self._module_id,
-            signaling_session_id,
-        )
-        self._ha_session_id = None
-        self._cancel_answer_watchdog()
-        self._cancel_unmute_task()
-        self._session_ready = False
-        self._incoming_candidate_mlines = None
-        self._pending_candidates.clear()
-        self._signaling_session_id = None
-        if signaling_session_id:
-            self._pending_terminate = self.hass.async_create_task(self._terminate(signaling_session_id))
+        _LOGGER.info("Closing WebRTC session for %s (signaling_session=%s)", self._module_id, viewer.device_session)
+        self._viewer = None
+        viewer.cancel_task()
+        if viewer.device_session:
+            task = self.hass.async_create_task(self._terminate(viewer.device_session))
+            self._terminates.add(task)
+            task.add_done_callback(self._terminates.discard)
+        if viewer.call and viewer.device_session:
+            self.coordinator.hang_up_call(viewer.call["session_id"])
+        elif viewer.call:
+            self.coordinator.release_call(viewer.call["session_id"])
+
+    @callback
+    def _fail(self, viewer: _Viewer, code: str, message: str) -> None:
+        """Close a stream and tell its frontend why."""
+        if self._viewer is viewer:
+            self._close(viewer)
+            viewer.send_message(WebRTCError(code=code, message=message))
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Hand the open session back while the signaling connection is still there."""
+        if self._viewer:
+            self._close(self._viewer)
+        await self._async_finish_terminates()
+        await super().async_will_remove_from_hass()
 
 
 class BticinoCallHomeCamera(BticinoWebRTCCamera):

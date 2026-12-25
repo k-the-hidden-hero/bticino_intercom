@@ -27,7 +27,7 @@ from custom_components.bticino_intercom import (
 )
 from custom_components.bticino_intercom.const import DOMAIN
 
-from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_ID, HOME_ID, _setup_integration
+from .conftest import BRIDGE_MAC, EXTERNAL_UNIT_ID, HOME_ID, _setup_integration, set_call
 
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
@@ -485,17 +485,21 @@ async def test_reject_call_service(
     signaling_client = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
     # Simulate an active call
-    coordinator._active_call = {
-        "session_id": "test-session",
-        "module_id": EXTERNAL_UNIT_ID,
-    }
+    set_call(
+        coordinator,
+        {
+            "session_id": "test-session",
+            "module_id": EXTERNAL_UNIT_ID,
+            "sdp": "v=0",
+        },
+    )
 
     events = async_capture_events(hass, "bticino_intercom_call")
 
     await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
     await hass.async_block_till_done()
 
-    assert coordinator._active_call is None
+    assert coordinator.active_call is None
     signaling_client.send_terminate.assert_called_once_with(session_id="test-session")
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
@@ -527,7 +531,7 @@ async def test_reject_call_without_session_terminates_nothing(
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     signaling_client = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
-    coordinator._active_call = {"session_id": None, "module_id": EXTERNAL_UNIT_ID}
+    set_call(coordinator, {"session_id": None, "module_id": EXTERNAL_UNIT_ID})
 
     events = async_capture_events(hass, "bticino_intercom_call")
 
@@ -535,7 +539,7 @@ async def test_reject_call_without_session_terminates_nothing(
     await hass.async_block_till_done()
 
     signaling_client.send_terminate.assert_not_called()
-    assert coordinator._active_call is None
+    assert coordinator.active_call is None
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
     assert end_events[0].data["reason"] == "rejected"

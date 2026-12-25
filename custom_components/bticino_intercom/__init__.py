@@ -18,7 +18,6 @@ from homeassistant.const import (
     # CONF_CLIENT_SECRET, # Keep commented out
     EVENT_HOMEASSISTANT_START,
     EVENT_HOMEASSISTANT_STOP,
-    STATE_ON,
 )
 from homeassistant.core import (
     CoreState,  # Re-add CoreState for check
@@ -29,10 +28,14 @@ from homeassistant.core import (
 from homeassistant.core import (
     Event as HAEvent,  # Re-add HAEvent type hint
 )
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from pybticino import AsyncAccount, AuthHandler, SignalingClient, WebsocketClient
@@ -313,50 +316,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # --- Register reject_call service ---
     async def _async_reject_call(call: ServiceCall) -> None:
-        """Reject the active incoming call."""
-        entry_id = call.data.get("entry_id")
-        if not entry_id:
-            entry_id = next(iter(hass.data.get(DOMAIN, {})), None)
-        if not entry_id or entry_id not in hass.data.get(DOMAIN, {}):
-            _LOGGER.warning("reject_call: no valid entry_id found")
-            return
-        entry_data = hass.data[DOMAIN][entry_id]
-        coord = entry_data[COORDINATOR_KEY]
-        sig = entry_data[SIGNALING_CLIENT_KEY]
+        """Reject the call that is ringing."""
+        entries = hass.data.get(DOMAIN, {})
+        entry_id = call.data.get("entry_id") or next(iter(entries), None)
+        if entry_id not in entries:
+            raise ServiceValidationError(f"No BTicino intercom is set up as {entry_id}")
+        coord = entries[entry_id][COORDINATOR_KEY]
+        sig = entries[entry_id][SIGNALING_CLIENT_KEY]
 
-        active_call = coord.active_call or {}
-        if active_call:
-            module_id = active_call.get("module_id") or coord._resolve_calling_module()
-            if module_id is None:
-                return
-            ring_session_id = active_call.get("session_id")
-        else:
-            # A ring with no RTC offer: the call sensor that is on names the
-            # unit, which the push itself does not when there are several.
-            registry = er.async_get(hass)
-            for module_id in coord.data.get("modules", {}):
-                sensor_id = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{entry_id}_call_{module_id}")
-                sensor = hass.states.get(sensor_id) if sensor_id else None
-                if sensor is not None and sensor.state == STATE_ON:
-                    break
-            else:
-                _LOGGER.debug("reject_call: no active call to reject")
-                return
-            ring_session_id = (sensor.attributes.get("ringing") or {}).get("session_id")
-        session_id = active_call.get("session_id")
-        if session_id:
+        ringing = coord.ringing_call
+        if ringing is None:
+            _LOGGER.debug("reject_call: nobody is ringing")
+            return
+        if ringing.get("session_id") and ringing.get("sdp"):
             # Name the call's own session: without an id the signaling client
             # falls back to its most recent one, which may be a live view.
             try:
-                await sig.send_terminate(session_id=session_id)
-            except Exception:
-                _LOGGER.exception("reject_call: failed to send terminate")
-                return
+                await sig.ensure_connected()
+                await sig.send_terminate(session_id=ringing["session_id"])
+            except (PyBticinoException, OSError, TimeoutError) as err:
+                raise HomeAssistantError(f"The call could not be rejected: {err}") from err
         else:
-            _LOGGER.debug("reject_call: the call has no signaling session, nothing to terminate")
-        coord._mark_session_closed(ring_session_id)
-        coord._fire_call_event("end", module_id, reason="rejected", session_id=ring_session_id)
-        coord._active_call = None
+            _LOGGER.debug("reject_call: the bridge sent no offer to terminate, only Home Assistant stops ringing")
+        coord.reject_call(ringing)
 
     hass.services.async_register(DOMAIN, "reject_call", _async_reject_call)
 
@@ -624,11 +606,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Clean up websocket client (disconnect is handled by task cancellation finally)
         entry_data.pop(WEBSOCKET_CLIENT_KEY, None)
 
-        # Clean up signaling client
-        signaling = entry_data.pop(SIGNALING_CLIENT_KEY, None)
-        if signaling and signaling.is_connected:
-            await signaling.disconnect()
-
         entry_data.pop(ACCOUNT_KEY, None)
 
         # Remove the start listener if HA has not started yet. Once it has, the
@@ -645,6 +622,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+    # The signaling connection goes last: the cameras just used it to hand
+    # their open sessions back to the device.
+    if entry_data and (signaling := entry_data.pop(SIGNALING_CLIENT_KEY, None)) and signaling.is_connected:
+        await signaling.disconnect()
 
     # Clean up hass.data[DOMAIN][entry.entry_id] only if unload succeeded
     if unload_ok and DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:

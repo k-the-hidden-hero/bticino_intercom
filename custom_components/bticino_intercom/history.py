@@ -29,6 +29,8 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     DOMAIN,
+    EVENT_TYPE_ACCEPTED_CALL,
+    EVENT_TYPE_ANSWERED_ELSEWHERE,
     HISTORY_DEFAULT_MAX_EVENTS,
     HISTORY_DEFAULT_RETENTION_DAYS,
     HISTORY_MAX_MAX_EVENTS,
@@ -223,15 +225,20 @@ class EventHistoryStore:
         event_type: str,
         ended_at: int | None = None,
     ) -> None:
-        """Mark an existing event as closed (terminated / answered_elsewhere)."""
+        """Record how a call went, and when.
+
+        A call somebody answered stays answered: the pushes that follow only
+        tell when it ended.
+        """
         async with self._lock:
             record = next((e for e in self._events if e.get("event_id") == event_id), None)
             if record is None:
                 _LOGGER.debug("async_close_call: no record for event_id=%s", event_id)
                 return
-            record["event_type"] = event_type
             record["ended_at"] = ended_at or _now_ts()
-            record["answered"] = event_type == "answered_elsewhere"
+            if not record.get("answered"):
+                record["event_type"] = event_type
+                record["answered"] = event_type in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE)
 
             # Voice-only calls (or any call where the snapshot push never
             # arrived) get a SOUND ONLY placeholder at close time. We defer
