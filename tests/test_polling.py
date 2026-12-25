@@ -95,7 +95,48 @@ async def test_an_outage_is_noticed_while_the_topology_is_fresh(polled: BticinoI
     assert polled.account.async_update_topology.await_count == 1
 
 
-@pytest.mark.parametrize("read", ["async_get_home_status", "async_get_events"])
+async def test_the_configs_are_read_once_per_poll_for_the_chosen_home(polled: BticinoIntercomCoordinator) -> None:
+    """One request carries both settings, and the account's other homes stay out."""
+    _make_bnc3(polled.account)
+
+    data = await polled._async_update_data()
+
+    polled.account.async_get_module_configs.assert_awaited_once_with(home_id=HOME_ID, module_ids=[BRIDGE_MAC])
+    assert data["configs"] == {BRIDGE_MAC: {"id": BRIDGE_MAC, **CONFIGS}}
+
+
+async def test_no_config_is_read_without_a_bnc3(polled: BticinoIntercomCoordinator) -> None:
+    """Every other model has no such settings, so the request is not made."""
+    data = await polled._async_update_data()
+
+    polled.account.async_get_module_configs.assert_not_awaited()
+    assert data["configs"] == {}
+
+
+async def test_a_failed_configs_read_keeps_the_last_configs(polled: BticinoIntercomCoordinator) -> None:
+    """The settings are an extra: their endpoint failing must not fail the poll."""
+    _make_bnc3(polled.account)
+    polled.data = await polled._async_update_data()
+    polled.account.async_get_module_configs.side_effect = ApiError(500, "Server down")
+
+    data = await polled._async_update_data()
+
+    assert data["configs"] == {BRIDGE_MAC: {"id": BRIDGE_MAC, **CONFIGS}}
+    assert polled._consecutive_transient_errors == 0
+
+
+async def test_a_config_without_an_id_does_not_fail_the_poll(polled: BticinoIntercomCoordinator) -> None:
+    """The settings are not worth losing the whole poll for."""
+    _make_bnc3(polled.account)
+    polled.account.async_get_module_configs.return_value = {"body": {"home": {"modules": [CONFIGS]}}}
+
+    data = await polled._async_update_data()
+
+    assert BRIDGE_MAC in data["modules"]
+    assert BRIDGE_MAC not in data["configs"]
+
+
+@pytest.mark.parametrize("read", ["async_get_home_status", "async_get_events", "async_get_module_configs"])
 async def test_a_rejected_login_reaches_reauth_from_every_read(polled: BticinoIntercomCoordinator, read: str) -> None:
     """Only outages are tolerated; rejected credentials need the user."""
     _make_bnc3(polled.account)

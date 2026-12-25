@@ -44,6 +44,11 @@ def get_module_subtype(module_data: Mapping[str, Any]) -> str | None:
     return _MODULE_TYPE_TO_SUBTYPE.get(module_type) if isinstance(module_type, str) else None
 
 
+def get_bnc3_ids(modules: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Return the ids of the BNC3 units, the only ones with settings to read (#71)."""
+    return [module_id for module_id, data in modules.items() if data.get("type") == "BNC3"]
+
+
 def format_timestamp_iso(timestamp: int | float | datetime | None) -> str | None:
     """Convert various timestamp formats to ISO 8601 string.
 

@@ -43,7 +43,7 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .history import EventHistoryStore
-from .utils import get_module_subtype
+from .utils import get_bnc3_ids, get_module_subtype
 
 # After this many consecutive transient API failures, raise UpdateFailed
 # instead of returning stale data, so entities are properly marked unavailable.
@@ -316,6 +316,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 "homes": homes_data,
                 "modules": modules_data,
                 "events_history": events_history_data,
+                "configs": await self._async_read_configs(modules_data),
                 DATA_LAST_EVENT: self.data.get(DATA_LAST_EVENT, {}),
             }
 
@@ -375,6 +376,18 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 raise
             _LOGGER.warning("Failed to read the %s of home %s: %s", what, self.home_id, err)
             return None
+
+    async def _async_read_configs(self, modules: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Read the settings of the home's BNC3 units, one request for all of them (#71)."""
+        module_ids = get_bnc3_ids(modules)
+        if not module_ids:
+            return {}
+        answer = await self._async_read(
+            "configs", self.account.async_get_module_configs(home_id=self.home_id, module_ids=module_ids)
+        )
+        if answer is None:
+            return self.data.get("configs", {})
+        return {module.get("id"): module for module in answer.get("body", {}).get("home", {}).get("modules", [])}
 
     def _fire_call_event(
         self,

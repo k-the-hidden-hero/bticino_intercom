@@ -1,6 +1,6 @@
 """Base entities for BTicino devices."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
@@ -69,3 +69,49 @@ class BticinoCommandEntity(BticinoEntity):
             )
         except (PyBticinoException, ValueError) as err:
             raise self._error("command_failed", error=str(err)) from err
+
+
+class BticinoConfigEntity(BticinoEntity):
+    """A setting of a BNC3 unit, which the coordinator reads at every poll (#71)."""
+
+    _attr_has_entity_name = False  # Its name starts with the unit's
+    _config_key: ClassVar[str]
+
+    @property
+    def _config(self) -> dict[str, Any]:
+        """Return the setting as last read or written, empty when it is not known."""
+        return self.coordinator.data.get("configs", {}).get(self._module_id, {}).get(self._config_key) or {}
+
+    @property
+    def available(self) -> bool:
+        """Return True if the setting is known."""
+        return super().available and bool(self._config)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return which unit the setting belongs to."""
+        return {
+            "home_id": self.coordinator.home_id,
+            "module_id": self._module_id,
+            "module_type": self._module.get("type"),
+        }
+
+    async def _async_write_config(self, values: dict[str, Any]) -> None:
+        """Write the setting and show it at once, or raise the reason it did not go through."""
+        coordinator = self.coordinator
+        try:
+            result = await coordinator.account.async_set_module_configs(
+                home_id=coordinator.home_id,
+                module_id=self._module_id,
+                module_type=self._module["type"],
+                configs={self._config_key: values},
+            )
+        except (PyBticinoException, ValueError) as err:
+            raise self._error("command_failed", error=str(err)) from err
+        if result.get("status") != "ok":
+            raise self._error("command_failed", error=str(result))
+
+        configs = coordinator.data["configs"]
+        module = {**configs.get(self._module_id, {}), self._config_key: {**self._config, **values}}
+        coordinator.data = {**coordinator.data, "configs": {**configs, self._module_id: module}}
+        coordinator.async_update_listeners()
