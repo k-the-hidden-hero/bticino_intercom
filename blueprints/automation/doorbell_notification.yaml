@@ -15,6 +15,7 @@ blueprint:
           filter:
             - domain: binary_sensor
               integration: bticino_intercom
+              device_class: sound
     door_lock:
       name: Door Lock
       description: The lock entity to open when the user taps "Open Door".
@@ -63,8 +64,8 @@ variables:
   tag: "bticino_doorbell_{{ call_sensor | md5 }}"
 
 action:
-  - alias: "Wait for the photo of this ring, which can come after the ring"
-    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).snapshot_url is defined }}"
+  - alias: "Wait for the photo of this ring, or to hear that it has none"
+    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).stored is defined }}"
     timeout:
       seconds: 5
 

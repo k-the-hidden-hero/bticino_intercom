@@ -36,6 +36,8 @@ max_exceeded: silent
 trigger:
   - platform: state
     entity_id: !input event_sensor
+    # After an outage or a restart the sensor comes back with the same old call
+    not_from: ["unavailable", "unknown"]
     to: "missed_call"
 
 action:

@@ -133,7 +133,7 @@ async def _ring(hass, sensor=FRONT, session_id="s1", photo=True):
     hass.states.async_set(sensor, "on", {"ringing": {}})
     ringing = {"session_id": session_id}
     if photo:
-        ringing["snapshot_url"] = "https://example.com/snap.jpg"
+        ringing |= {"snapshot_url": "https://example.com/snap.jpg", "stored": True}
     hass.states.async_set(sensor, "on", {"ringing": ringing})
     await _settle()
 
@@ -253,6 +253,30 @@ async def test_auto_open_works_without_a_phone(hass, start, doors):
     assert _opened(doors) == ["lock.front"]
 
 
+async def test_auto_open_keeps_to_its_hours(hass, start, doors):
+    later = [(dt_util.now() + timedelta(hours=hours)).strftime("%H:%M:%S") for hours in (1, 2)]
+    await start(_auto_open(time_start=later[0], time_end=later[1]))
+    await _ring(hass)
+    assert _opened(doors) == []
+
+
+async def test_auto_open_waits_before_opening(hass, start, doors):
+    await start(_auto_open(open_delay=5))
+    await _ring(hass)
+    assert _opened(doors) == []
+    await _pass_time(hass, 5)
+    assert _opened(doors) == ["lock.front"]
+
+
+@pytest.mark.parametrize("blueprint", sorted(path.name for path in BLUEPRINTS.glob("doorbell_*.yaml")))
+def test_only_a_doorbell_can_be_chosen_as_the_doorbell(blueprint):
+    """The bridge's "busy" sensor is a binary sensor too, and would open the door with nobody there."""
+    selector = load_yaml(BLUEPRINTS / blueprint)["blueprint"]["input"]["call_sensor"]["selector"]
+    assert selector["entity"]["filter"] == [
+        {"domain": "binary_sensor", "integration": "bticino_intercom", "device_class": "sound"}
+    ]
+
+
 async def test_auto_open_opens_once_when_the_cloud_drops_during_a_ring(hass, start, phone, doors):
     await start(_auto_open(notify_device=phone.device_id))
     await _ring(hass)
@@ -347,6 +371,14 @@ async def test_the_snapshot_is_the_one_of_this_ring(
     await _pass_time(hass, 5)
     await hass.async_block_till_done()
     assert (len(events), len(actions)) == (2, 2)
+    await _push(ws_rtc_terminate, "third")
+
+    # Nor must a ring whose photo could not be downloaded
+    await _push(ws_rtc_offer, "fourth")
+    await _push(ws_incoming_call, "fourth")
+    await _pass_time(hass, 5)
+    await hass.async_block_till_done()
+    assert (len(events), len(actions)) == (2, 2)
 
 
 # --- Incoming call ---
@@ -383,7 +415,7 @@ async def test_reject_ends_the_call_that_rang(hass, start, phone):
     rejected = async_mock_service(hass, DOMAIN, "reject_call", raise_exception=HomeAssistantError("already over"))
     await _incoming_call(hass, start)
     await phone.tap(phone.buttons[1]["action"])
-    assert [call.data for call in rejected] == [{"entry_id": "entry"}]
+    assert [call.data for call in rejected] == [{"entry_id": "entry", "session_id": "s1"}]
     assert phone.pushes[-1]["message"] == "clear_notification"
 
 
@@ -413,3 +445,14 @@ async def test_a_missed_call_is_notified_once(hass, start, phone):
     await _settle()
     assert [push["title"] for push in phone.pushes] == ["Missed Call"]
     assert phone.pushes[0]["data"]["image"] == "/api/camera_proxy/camera.snapshot"
+
+
+@pytest.mark.parametrize("gone", ["unavailable", "unknown"])
+async def test_an_old_missed_call_is_not_notified_after_an_outage(hass, start, phone, gone):
+    hass.states.async_set("sensor.last_event", "missed_call")
+    inputs = {"event_sensor": "sensor.last_event", "snapshot_camera": "camera.snapshot"}
+    await start(("missed_call_log.yaml", {**inputs, "notify_device": phone.device_id}))
+    hass.states.async_set("sensor.last_event", gone)
+    hass.states.async_set("sensor.last_event", "missed_call")
+    await _settle()
+    assert phone.pushes == []

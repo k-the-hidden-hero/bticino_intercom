@@ -17,6 +17,7 @@ blueprint:
           filter:
             - domain: binary_sensor
               integration: bticino_intercom
+              device_class: sound
     snapshot_camera:
       name: Snapshot Camera
       description: The camera entity that provides the doorbell snapshot.
@@ -66,7 +67,7 @@ variables:
 
 action:
   - alias: "Wait for the photo of this ring, which can come after the ring"
-    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).snapshot_url is defined }}"
+    wait_template: "{{ (state_attr(call_sensor, 'ringing') or {}).stored | default(false) }}"
     timeout:
       seconds: 5
     continue_on_timeout: false

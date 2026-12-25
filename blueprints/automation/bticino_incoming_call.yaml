@@ -57,6 +57,8 @@ action:
       data:
         tag: "{{ tag }}"
         timeout: 30
+        ttl: 0
+        priority: high
         channel: alarm_stream
         push:
           interruption-level: time-sensitive
@@ -91,6 +93,7 @@ action:
         continue_on_error: true
         data:
           entry_id: "{{ trigger.event.data.entry_id }}"
+          session_id: "{{ session_id }}"
 
   - service: !input notify_service
     data:

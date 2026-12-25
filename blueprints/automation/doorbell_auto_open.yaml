@@ -17,6 +17,7 @@ blueprint:
           filter:
             - domain: binary_sensor
               integration: bticino_intercom
+              device_class: sound
     door_lock:
       name: Door Lock
       description: The lock entity to open automatically.
