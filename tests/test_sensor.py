@@ -154,6 +154,22 @@ async def test_bridge_websocket_status_sensor(
     assert state.state == "connected"
 
 
+async def test_the_status_of_an_offline_bridge_and_of_one_that_is_back(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """The cloud then says that it is not reachable, and nothing of its connection."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    [entity_id] = [s for s in hass.states.async_entity_ids("sensor") if "websocket_status" in s]
+    status = coordinator.account.async_get_home_status
+    online = status.return_value
+    offline = {"status": "ok", "body": {"home": {"modules": [{"id": BRIDGE_MAC, "reachable": False}]}}}
+    for answer, shown in ((offline, "disconnected"), (online, "connected")):
+        status.return_value = answer
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(entity_id).state == shown
+
+
 async def test_bridge_local_ip_sensor(
     hass: HomeAssistant,
     mock_setup_entry: MockConfigEntry,

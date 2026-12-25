@@ -273,10 +273,12 @@ class BticinoBridgeWebsocketStatusSensor(BticinoSensor):
     _attr_icon = "mdi:connection"
 
     def _update_state(self) -> None:
-        """Show the connection the cloud reports."""
-        self._attr_native_value = {True: "connected", False: "disconnected"}.get(
-            self._module.get("websocket_connected")
-        )
+        """Show the connection the cloud reports.
+
+        Of an offline bridge it only says that it is not reachable.
+        """
+        connected = self._module.get("reachable", True) and self._module.get("websocket_connected")
+        self._attr_native_value = {True: "connected", False: "disconnected"}.get(connected)
 
 
 class BticinoBridgeLocalIpSensor(BticinoSensor):
