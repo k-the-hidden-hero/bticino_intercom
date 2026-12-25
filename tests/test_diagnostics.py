@@ -26,7 +26,13 @@ async def test_diagnostics_hold_no_personal_data(hass: HomeAssistant, mock_setup
         home_id: [
             {
                 "type": "outdoor",
-                "subevents": [{"type": "incoming_call", "snapshot": {"url": "https://pictures.example/1?sig=abc"}}],
+                "subevents": [
+                    {
+                        "type": "missed_call",
+                        "message": "Missed call from Villa Rossi entrance",
+                        "snapshot": {"url": "https://pictures.example/1?sig=abc"},
+                    }
+                ],
             }
         ]
     }

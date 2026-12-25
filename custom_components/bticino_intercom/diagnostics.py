@@ -19,6 +19,7 @@ REDACT_COORDINATOR = {
     # Who lives where
     "name",
     "module_name",
+    "message",  # "Missed call from <module name>"
     "pseudo",
     "persons",
     "coordinates",
