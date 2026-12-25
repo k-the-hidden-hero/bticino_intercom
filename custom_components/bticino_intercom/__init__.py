@@ -612,6 +612,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _LOGGER.info("Unloading BTicino integration entry: %s", entry.entry_id)
 
     # Stop the WebSocket connection manager task
+    signaling = None
     if entry_data := hass.data.get(DOMAIN, {}).get(entry.entry_id):
         websocket_task = entry_data.pop(WEBSOCKET_TASK_KEY, None)
         if websocket_task:
@@ -624,10 +625,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Clean up websocket client (disconnect is handled by task cancellation finally)
         entry_data.pop(WEBSOCKET_CLIENT_KEY, None)
 
-        # Clean up signaling client
         signaling = entry_data.pop(SIGNALING_CLIENT_KEY, None)
-        if signaling and signaling.is_connected:
-            await signaling.disconnect()
 
         entry_data.pop(ACCOUNT_KEY, None)
 
@@ -645,6 +643,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+    # Clean up the signaling client after the cameras, which use it to end the
+    # sessions they still have open
+    if signaling and signaling.is_connected:
+        await signaling.disconnect()
 
     # Clean up hass.data[DOMAIN][entry.entry_id] only if unload succeeded
     if unload_ok and DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:

@@ -732,3 +732,104 @@ async def test_closing_during_candidate_flush_starts_no_unmute_task(hass, mock_s
     await hass.async_block_till_done()
     assert camera._unmute_task is None
     signaling.send_player.assert_not_awaited()
+
+
+async def test_a_second_answer_does_not_disturb_the_first(hass, mock_setup_entry):
+    """Two taps, or two phones, for one ring: they would share the call's session."""
+    from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCError
+
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    first, second = [], []
+
+    async def answer_again_before_the_ack(*_args, **_kwargs):
+        await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone_b", second.append)
+        camera.close_webrtc_session("phone_b")
+        return {}
+
+    signaling.send_answer = AsyncMock(side_effect=answer_again_before_the_ack)
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone_a", first.append)
+
+    assert [type(m) for m in first] == [WebRTCAnswer]
+    assert [(type(m), m.code) for m in second] == [(WebRTCError, "call_already_answered")]
+    signaling.send_answer.assert_awaited_once()
+    signaling.send_terminate.assert_not_called()
+    assert camera._ha_session_id == "phone_a"
+
+
+async def test_closing_after_a_lost_ack_hangs_up(hass, mock_setup_entry):
+    """The device may have taken the call, so it must not stay on it."""
+    from pybticino.exceptions import PyBticinoException
+
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    signaling.send_answer = AsyncMock(side_effect=PyBticinoException("no ack"))
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+    signaling.send_terminate.assert_not_called()
+
+    camera.close_webrtc_session("ha_sess")
+    await hass.async_block_till_done()
+
+    signaling.send_terminate.assert_awaited_once_with("sess_incoming")
+
+
+async def test_closing_after_a_refused_answer_leaves_the_call_alone(hass, mock_setup_entry):
+    """Somebody else may be on it."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {"error": {"code": 2, "message": "No"}})
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "ha_sess", [].append)
+
+    camera.close_webrtc_session("ha_sess")
+    await hass.async_block_till_done()
+
+    signaling.send_terminate.assert_not_called()
+
+
+async def _open_live_view(camera, signaling, stream: str, session_id: str) -> None:
+    signaling.send_offer = AsyncMock(return_value=session_id)
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, stream, [].append)
+    camera._cancel_answer_watchdog()
+
+
+async def test_answering_ends_an_open_live_view(hass, mock_setup_entry):
+    """The wall tablet shows the entrance while the phone answers the ring."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    call, camera.coordinator._active_call = camera.coordinator._active_call, None
+    await _open_live_view(camera, signaling, "tablet", "sess_live")
+
+    camera.coordinator._active_call = call
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone", [].append)
+
+    signaling.send_terminate.assert_awaited_once_with("sess_live")
+    assert camera._signaling_session_id == "sess_incoming"
+
+
+async def test_a_second_viewer_does_not_strand_the_answered_call(hass, mock_setup_entry):
+    """Each stream ends its own session, whichever closes first."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone", [].append)
+    await _open_live_view(camera, signaling, "tablet", "sess_live")
+    signaling.send_terminate.assert_not_called()
+
+    camera.close_webrtc_session("phone")
+    await hass.async_block_till_done()
+    signaling.send_terminate.assert_awaited_once_with("sess_incoming")
+    assert camera._signaling_session_id == "sess_live"
+
+    camera.close_webrtc_session("tablet")
+    await hass.async_block_till_done()
+    assert [call.args[0] for call in signaling.send_terminate.await_args_list] == ["sess_incoming", "sess_live"]
+
+
+async def test_unloading_ends_the_open_sessions_before_disconnecting(hass, mock_setup_entry):
+    """The signaling client forgets its sessions when it disconnects."""
+    camera, signaling = _prep_answer_mode(hass, mock_setup_entry, {})
+    await camera.async_handle_async_webrtc_offer(_OFFER_SDP, "phone", [].append)
+    await _open_live_view(camera, signaling, "tablet", "sess_live")
+    signaling.reset_mock()
+
+    assert await hass.config_entries.async_unload(mock_setup_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert [(call[0], call.args) for call in signaling.mock_calls if call[0] in ("send_terminate", "disconnect")] == [
+        ("send_terminate", ("sess_incoming",)),
+        ("send_terminate", ("sess_live",)),
+        ("disconnect", ()),
+    ]

@@ -362,8 +362,13 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         # Terminate started by close_webrtc_session; the next offer waits for
         # it, so the device has its peer slot back before being asked again.
         self._pending_terminate: asyncio.Task | None = None
+        # Sessions left open when a newer stream took their place during a
+        # call, by browser stream: each one ends when its own stream closes.
+        self._replaced_streams: dict[str, str] = {}
         # Incoming call already answered: the device's offer cannot be reused.
         self._answered_call_session: str | None = None
+        # An answer to the incoming call is waiting for its ack.
+        self._answer_in_progress = False
         # Watchdog that frees the device peer slot when no answer ever arrives
         self._answer_watchdog: asyncio.Task | None = None
         self._unmute_task: asyncio.Task | None = None
@@ -943,6 +948,13 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             send_message(WebRTCError(code="no_device", message="No bridge device found"))
             return
 
+        if self._answer_in_progress:
+            # Two taps, or two phones, for the same ring. Both would use the
+            # call's own session, so the second one must not touch the first.
+            send_message(WebRTCError(code="call_already_answered", message="This call is already being answered"))
+            return
+
+        previous_stream = self._ha_session_id
         self._ha_session_id = session_id
         self._browser_connected = asyncio.Event()
         self._cancel_unmute_task()
@@ -1081,15 +1093,27 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                     {browser: device for device, browser in device_to_browser_media.items()},
                 )
                 answer_sdp = self.convert_offer_to_answer_sdp(answer_sdp)
-                ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
+                self._answer_in_progress = True
+                try:
+                    await self._release_previous_session(call_session)
+                    # Known before the ack: the device may take the call and
+                    # its ack get lost, and closing the stream has to hang up.
+                    self._signaling_session_id = call_session
+                    ack = await self._signaling.send_answer(answer_sdp, session_id=call_session)
+                finally:
+                    self._answer_in_progress = False
                 if ack and ack.get("error"):
                     error = ack["error"]
+                    if self._signaling_session_id == call_session:
+                        # Not our call, so closing the stream must not end it.
+                        self._signaling_session_id = None
                     send_message(WebRTCError(code="answer_refused", message=str(error.get("message", error))))
                     return
                 if self._ha_session_id != session_id:
                     # Closed while the answer awaited its ack: the device took a
                     # call nobody is listening to, so hang it up.
-                    await self._terminate(call_session)
+                    if call_session not in self._ended_sessions:
+                        await self._terminate(call_session)
                     return
                 if call_session in self._ended_sessions:
                     return
@@ -1107,7 +1131,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 # A session left over from a previous view still holds its peer
                 # slot on the device.  Hand it back before asking for a new one,
                 # otherwise the device answers "Max number of peers reached".
-                await self._release_stale_session()
+                await self._release_stale_session(previous_stream)
 
                 # Capture the session id from the offer ack right away. The device
                 # may reject the offer ("Max number of peers reached") or the stream
@@ -1133,7 +1157,6 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
             # In answer mode, we're ready immediately (no on_answer callback expected).
             # In offer mode, on_answer handles this when the device responds.
             if answer_call:
-                self._signaling_session_id = answer_call.get("session_id")
                 self._session_ready = True
                 await self._flush_pending_candidates()
                 if self._ha_session_id != session_id:
@@ -1146,10 +1169,20 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
                 )
 
         except Exception as err:
-            _LOGGER.exception("Failed to handle WebRTC offer")
+            if self._ha_session_id == session_id:
+                _LOGGER.exception("Failed to handle WebRTC offer")
+            else:
+                _LOGGER.debug("WebRTC offer of a closed stream failed: %s", err)
             send_message(WebRTCError(code="offer_failed", message=str(err)))
 
-    async def _release_stale_session(self) -> None:
+    async def _release_previous_session(self, call_session: str | None) -> None:
+        """Give back the slot of a live view that was open when the call came."""
+        previous = self._signaling_session_id
+        if previous and previous != call_session:
+            self._signaling_session_id = None
+            await self._terminate(previous)
+
+    async def _release_stale_session(self, previous_stream: str | None) -> None:
         """Terminate a session this camera left behind on an earlier attempt.
 
         A view that ended without a clean terminate (device reboot, rejected
@@ -1160,12 +1193,16 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         Only this camera's own session is released — the shared SignalingClient
         also tracks other cameras' sessions, which may still be streaming.
         """
-        if self.coordinator.active_call:
-            # The device is on a call — that session is in use, not stale.
-            return
-
         stale_session = self._signaling_session_id
         if not stale_session:
+            return
+
+        if self.coordinator.active_call:
+            # The device is on a call - that session is in use, not stale. It
+            # ends when the stream it belongs to is closed.
+            if previous_stream:
+                self._signaling_session_id = None
+                self._replaced_streams[previous_stream] = stale_session
             return
 
         _LOGGER.debug("Releasing stale signaling session %s before new offer", stale_session)
@@ -1329,6 +1366,10 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         path terminates it as soon as the ack arrives (issue #58 / #60).
         """
         if session_id != self._ha_session_id:
+            if replaced_session := self._replaced_streams.pop(session_id, None):
+                _LOGGER.info("Closing replaced WebRTC session (signaling_session=%s)", replaced_session)
+                self._pending_terminate = self.hass.async_create_task(self._terminate(replaced_session))
+                return
             # A stream this camera no longer serves: its session was already
             # released when the newer one started.
             _LOGGER.debug("Ignoring close of superseded WebRTC session %s", session_id)
@@ -1348,6 +1389,22 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         self._signaling_session_id = None
         if signaling_session_id:
             self._pending_terminate = self.hass.async_create_task(self._terminate(signaling_session_id))
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Give the device its peer slots back when the integration is unloaded.
+
+        The browser closes its stream later, when this camera is gone.
+        """
+        self._ha_session_id = None
+        self._cancel_answer_watchdog()
+        self._cancel_unmute_task()
+        await self._await_pending_terminate()
+        sessions = [*self._replaced_streams.values(), self._signaling_session_id]
+        self._replaced_streams.clear()
+        self._signaling_session_id = None
+        for signaling_session_id in filter(None, sessions):
+            await self._terminate(signaling_session_id)
+        await super().async_will_remove_from_hass()
 
 
 class BticinoCallHomeCamera(BticinoWebRTCCamera):
