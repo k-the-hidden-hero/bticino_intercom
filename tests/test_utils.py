@@ -65,3 +65,23 @@ async def test_cleanup_skipped_when_no_entities_created(
     cleanup_orphaned_entities(hass, mock_config_entry.entry_id, "lock", [])
 
     assert er.async_get(hass).async_get(registered_lock.entity_id) is not None
+
+
+@pytest.mark.parametrize(("known_modules", "kept"), [({"bridge": {}}, True), ({"bridge": {}, "module1": {}}, False)])
+async def test_cleanup_keeps_the_entities_of_a_missing_module(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    registered_lock: er.RegistryEntry,
+    known_modules: dict,
+    kept: bool,
+) -> None:
+    """A partial topology says nothing about the modules it leaves out.
+
+    A module that is there, but no longer makes this entity, is an orphan: this
+    is how a light turns into a lock when its option changes.
+    """
+    current = [MagicMock(unique_id=f"{mock_config_entry.entry_id}_bridge_busy")]
+
+    cleanup_orphaned_entities(hass, mock_config_entry.entry_id, "lock", current, known_modules)
+
+    assert (er.async_get(hass).async_get(registered_lock.entity_id) is not None) is kept

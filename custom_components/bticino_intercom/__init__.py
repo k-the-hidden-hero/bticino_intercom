@@ -545,7 +545,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data[WEBSOCKET_TASK_KEY] = connection_task
 
     # Schedule the WebSocket start — always deferred to avoid running during setup
-    if hass.state == CoreState.running:
+    # In the last phase of the start EVENT_HOMEASSISTANT_START has already been sent
+    if hass.state in (CoreState.starting, CoreState.running):
         _LOGGER.debug("Home Assistant already running, scheduling WebSocket manager via call_later.")
         deferred_ws_task = hass.async_create_task(
             _deferred_start_websocket(hass, entry, _async_start_websocket_manager),

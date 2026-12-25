@@ -1,7 +1,7 @@
 """Platform for doorbell event integration."""
 
 import logging
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from homeassistant.components.event import DoorbellEventType, EventDeviceClass, EventEntity
 from homeassistant.config_entries import ConfigEntry
@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN, SIGNAL_CALL_RECEIVED, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
-from .utils import cleanup_orphaned_entities, get_module_subtype
+from .utils import async_setup_module_entities, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,14 +25,12 @@ async def async_setup_entry(
     """Set up the BTicino event platform."""
     coordinator: BticinoIntercomCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
 
-    entities = []
-    if coordinator.data and "modules" in coordinator.data:
-        for module_id, module_data in coordinator.data["modules"].items():
-            if get_module_subtype(module_data) == SUBTYPE_EXTERNAL_UNIT:
-                entities.append(BticinoDoorbellEvent(coordinator, module_id))
+    def _create_entity(module_id: str, module_data: dict[str, Any]) -> EventEntity | None:
+        if get_module_subtype(module_data) == SUBTYPE_EXTERNAL_UNIT:
+            return BticinoDoorbellEvent(coordinator, module_id)
+        return None
 
-    cleanup_orphaned_entities(hass, entry.entry_id, "event", entities)
-    async_add_entities(entities)
+    async_setup_module_entities(coordinator, "event", async_add_entities, _create_entity)
 
 
 class BticinoDoorbellEvent(BticinoEntity, EventEntity):

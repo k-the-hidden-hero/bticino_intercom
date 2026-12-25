@@ -646,3 +646,23 @@ async def test_the_bridge_and_its_modules_cannot_be_deleted(
             config_entry_id=mock_setup_entry.entry_id, identifiers={(DOMAIN, module_id)}
         )
         assert not await async_remove_config_entry_device(hass, mock_setup_entry, device), module_id
+
+
+async def test_push_starts_when_setup_ends_in_the_last_phase_of_the_start(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+    enable_custom_integrations: None,
+) -> None:
+    """EVENT_HOMEASSISTANT_START has already been sent then, and is not sent again."""
+    hass.set_state(CoreState.starting)
+
+    with patch("custom_components.bticino_intercom._deferred_start_websocket", new=AsyncMock()) as start:
+        await _setup_integration(
+            hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+
+    start.assert_awaited_once()

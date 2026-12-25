@@ -419,6 +419,7 @@ def _install_history(hass, entry, tmp_path, events: list[dict]) -> None:
     for event in events:
         (tmp_path / f"{event['event_id']}.jpg").write_bytes(event["event_id"].encode())
     store = MagicMock()
+    store.async_unload = AsyncMock()
     store.list_events.side_effect = lambda *, limit=None, module_id=None: [
         e for e in events if module_id is None or e["module_id"] == module_id
     ][:limit]

@@ -19,7 +19,7 @@ from .const import (
 )
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
-from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
+from .utils import async_setup_module_entities, format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,37 +33,15 @@ async def async_setup_entry(
     coordinator: BticinoIntercomCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     light_as_lock = entry.options.get("light_as_lock", False)
 
-    entities = []
-    if coordinator.data and "modules" in coordinator.data:
-        _LOGGER.debug("Lock Setup: Found %d modules in coordinator data.", len(coordinator.data["modules"]))
-        for module_id, module_data in coordinator.data["modules"].items():
-            subtype = get_module_subtype(module_data)
+    def _create_entity(module_id: str, module_data: dict[str, Any]) -> LockEntity | None:
+        subtype = get_module_subtype(module_data)
+        if subtype == SUBTYPE_DOORLOCK:
+            return BticinoLock(coordinator, module_id)
+        if subtype == SUBTYPE_STAIRCASE_LIGHT and light_as_lock:
+            return BticinoLightAsLock(coordinator, module_id)
+        return None
 
-            if subtype == SUBTYPE_DOORLOCK:
-                _LOGGER.debug("Found lock module: %s", module_id)
-                entities.append(BticinoLock(coordinator, module_id))
-            elif subtype == SUBTYPE_STAIRCASE_LIGHT and light_as_lock:
-                _LOGGER.debug(
-                    "Found light module %s, representing as lock (light_as_lock=True).",
-                    module_id,
-                )
-                entities.append(BticinoLightAsLock(coordinator, module_id))
-            elif subtype == SUBTYPE_STAIRCASE_LIGHT and not light_as_lock:
-                _LOGGER.debug(
-                    "Found light module %s, but configured as light. Skipping lock entity creation.",
-                    module_id,
-                )
-            elif subtype:
-                _LOGGER.debug(
-                    "Lock Setup: Module %s subtype '%s' did not match expected lock/light subtypes.",
-                    module_id,
-                    subtype,
-                )
-    if not entities:
-        _LOGGER.debug("No BTicino lock modules found or configured to be represented as lock")
-
-    cleanup_orphaned_entities(hass, entry.entry_id, "lock", entities)
-    async_add_entities(entities)
+    async_setup_module_entities(coordinator, "lock", async_add_entities, _create_entity)
 
 
 class BticinoLock(BticinoEntity, LockEntity):

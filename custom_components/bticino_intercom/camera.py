@@ -5,7 +5,7 @@ import logging
 import re
 from collections import deque
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.dt import utc_from_timestamp, utcnow
 from pybticino import AsyncAccount, PyBticinoException, SignalingClient
@@ -33,7 +34,7 @@ except ImportError:  # older releases have no native two-way audio
 
 from .const import DOMAIN, IMAGE_CACHE_SECONDS, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
-from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
+from .utils import async_setup_module_entities, format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +61,11 @@ INCOMING_CALL_WAIT_SECONDS = 5
 # session's. A few are enough: they are only ever the last ones closed.
 ENDED_SESSIONS_REMEMBERED = 4
 
+# TURN credentials are temporary, so they are fetched again every hour. The
+# check runs more often, to repeat a fetch that failed.
+TURN_REFRESH_INTERVAL = timedelta(hours=1)
+TURN_CHECK_INTERVAL = timedelta(minutes=5)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -77,31 +83,66 @@ async def async_setup_entry(
     account: AsyncAccount = hass.data[DOMAIN][entry.entry_id]["account"]
     signaling_client: SignalingClient = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
 
-    entities: list[Camera] = [BticinoSnapshotCamera(coordinator)]
+    turn_servers = TurnServers(account)
+    entry.async_create_background_task(hass, turn_servers.async_refresh(), f"{DOMAIN} TURN servers")
+    entry.async_on_unload(async_track_time_interval(hass, turn_servers.async_refresh, TURN_CHECK_INTERVAL))
 
-    # Create one WebRTC camera per external unit (BNEU module)
-    external_units = [
-        (mid, mdata)
-        for mid, mdata in coordinator.data.get("modules", {}).items()
-        if get_module_subtype(mdata) == SUBTYPE_EXTERNAL_UNIT
-    ]
-    for mid, mdata in external_units:
-        entities.append(
-            BticinoWebRTCCamera(
-                coordinator,
-                account,
-                signaling_client,
-                module_id=mid,
-                module_name=mdata.get("name", mid),
-            )
+    def _create_entity(module_id: str, module_data: dict[str, Any]) -> Camera | None:
+        """Create one WebRTC camera per external unit (BNEU module)."""
+        if get_module_subtype(module_data) != SUBTYPE_EXTERNAL_UNIT:
+            return None
+        return BticinoWebRTCCamera(
+            coordinator,
+            turn_servers,
+            signaling_client,
+            module_id=module_id,
+            module_name=module_data.get("name", module_id),
         )
 
-    # Call Home rings the indoor monitor: same offer as any other camera, but
-    # addressed to the bridge's own module id instead of an external unit.
-    entities.append(BticinoCallHomeCamera(coordinator, account, signaling_client))
+    async_setup_module_entities(
+        coordinator,
+        "camera",
+        async_add_entities,
+        _create_entity,
+        [
+            BticinoSnapshotCamera(coordinator),
+            # Call Home rings the indoor monitor: same offer as any other
+            # camera, but addressed to the bridge's own module id instead of an
+            # external unit.
+            BticinoCallHomeCamera(coordinator, turn_servers, signaling_client),
+        ],
+    )
 
-    cleanup_orphaned_entities(hass, entry.entry_id, "camera", entities)
-    async_add_entities(entities)
+
+class TurnServers:
+    """The TURN servers' credentials, shared by the cameras of an entry."""
+
+    def __init__(self, account: AsyncAccount) -> None:
+        """Initialize without servers: they are fetched by async_refresh."""
+        self.ice_servers: list[RTCIceServer] = []
+        self._account = account
+        self._fetched_at: datetime | None = None
+
+    async def async_refresh(self, now: datetime | None = None) -> None:
+        """Fetch the credentials if they are old, or were never received."""
+        now = now or utcnow()
+        if self._fetched_at and now - self._fetched_at < TURN_REFRESH_INTERVAL:
+            return
+        try:
+            servers = await self._account.async_get_turn_servers()
+        except Exception as err:
+            _LOGGER.warning("Failed to fetch TURN servers, WebRTC may not work behind NAT: %s", err)
+            return
+        self.ice_servers = [
+            RTCIceServer(
+                urls=server.get("urls", server.get("url", [])),
+                username=server.get("username"),
+                credential=server.get("credential"),
+            )
+            for server in servers
+        ]
+        self._fetched_at = now
+        _LOGGER.debug("Loaded %d TURN/STUN servers", len(self.ice_servers))
 
 
 class BticinoBaseEventCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera):
@@ -334,7 +375,7 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
     def __init__(
         self,
         coordinator: BticinoIntercomCoordinator,
-        account: AsyncAccount,
+        turn_servers: TurnServers,
         signaling_client: SignalingClient,
         module_id: str | None,
         module_name: str,
@@ -342,12 +383,11 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
         """Initialize the WebRTC camera."""
         super().__init__(coordinator)
         Camera.__init__(self)
-        self._account = account
         self._signaling = signaling_client
         self._module_id = module_id
         self._attr_unique_id = f"{coordinator.entry.entry_id}_webrtc_{module_id}"
         self._attr_name = module_name
-        self._turn_servers: list[RTCIceServer] = []
+        self._turn_servers = turn_servers
         # Buffer for ICE candidates that arrive before session is ready
         self._pending_candidates: list[RTCIceCandidateInit] = []
         self._incoming_candidate_mlines: dict[int, int] | None = None
@@ -1300,26 +1340,8 @@ class BticinoWebRTCCamera(CoordinatorEntity[BticinoIntercomCoordinator], Camera)
     def _async_get_webrtc_client_configuration(self) -> WebRTCClientConfiguration:
         """Return WebRTC client configuration with TURN servers."""
         return WebRTCClientConfiguration(
-            configuration=RTCConfiguration(ice_servers=list(self._turn_servers)),
+            configuration=RTCConfiguration(ice_servers=list(self._turn_servers.ice_servers)),
         )
-
-    async def async_added_to_hass(self) -> None:
-        """Fetch TURN servers when entity is added."""
-        await super().async_added_to_hass()
-
-        try:
-            ice_servers_raw = await self._account.async_get_turn_servers()
-            self._turn_servers = [
-                RTCIceServer(
-                    urls=server.get("urls", server.get("url", [])),
-                    username=server.get("username"),
-                    credential=server.get("credential"),
-                )
-                for server in ice_servers_raw
-            ]
-            _LOGGER.info("Loaded %d TURN/STUN servers", len(self._turn_servers))
-        except Exception:
-            _LOGGER.warning("Failed to fetch TURN servers, WebRTC may not work behind NAT")
 
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
@@ -1381,13 +1403,13 @@ class BticinoCallHomeCamera(BticinoWebRTCCamera):
     def __init__(
         self,
         coordinator: BticinoIntercomCoordinator,
-        account: AsyncAccount,
+        turn_servers: TurnServers,
         signaling_client: SignalingClient,
     ) -> None:
         """Initialize the Call Home camera."""
         super().__init__(
             coordinator,
-            account,
+            turn_servers,
             signaling_client,
             # Dial the bridge itself: its product type is not an external unit,
             # which is exactly what makes the call a "call home".

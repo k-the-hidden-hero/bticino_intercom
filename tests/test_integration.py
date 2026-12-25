@@ -30,7 +30,7 @@ from custom_components.bticino_intercom.const import (
     EVENT_LOGBOOK_TERMINATED,
 )
 
-from .conftest import BRIDGE_MAC, EXT_UNIT_MODULE_ID, LIGHT_MODULE_ID, LOCK_MODULE_ID
+from .conftest import BRIDGE_MAC, EXT_UNIT_MODULE_ID, LIGHT_MODULE_ID, LOCK_MODULE_ID, _setup_integration
 
 # ---------------------------------------------------------------------------
 # Device & Entity Registry
@@ -611,3 +611,42 @@ async def test_polling_refresh_updates_bridge_sensors(
     await hass.async_block_till_done()
 
     assert int(hass.states.get(wifi_id).state) == -42
+
+
+async def test_a_partial_topology_at_startup_costs_no_entity(
+    hass: HomeAssistant,
+    mock_setup_entry: MockConfigEntry,
+    mock_auth_handler: AsyncMock,
+    mock_account: AsyncMock,
+    mock_websocket_client: AsyncMock,
+    mock_signaling_client: AsyncMock,
+) -> None:
+    """The cloud answers with the bridge alone, and with every module an hour later."""
+    registry = er.async_get(hass)
+
+    def _registered() -> dict[str, str]:
+        entries = er.async_entries_for_config_entry(registry, mock_setup_entry.entry_id)
+        return {entry.unique_id: entry.entity_id for entry in entries}
+
+    before = _registered()
+    states_before = set(hass.states.async_entity_ids())
+    home = mock_account.homes[mock_setup_entry.data["home_id"]]
+    all_modules = home.modules
+    home.modules = [module for module in all_modules if module.id == BRIDGE_MAC]
+    assert len(home.modules) == 1
+
+    assert await hass.config_entries.async_unload(mock_setup_entry.entry_id)
+    await _setup_integration(
+        hass, mock_setup_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+    assert _registered() == before
+
+    home.modules = all_modules
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    coordinator._topology_fetched_at = None
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert _registered() == before
+    assert set(hass.states.async_entity_ids()) == states_before
+    assert not [state for state in hass.states.async_all() if state.attributes.get("restored")]

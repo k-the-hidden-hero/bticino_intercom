@@ -26,7 +26,7 @@ from .const import (
 )
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
-from .utils import cleanup_orphaned_entities, format_timestamp_iso, get_module_subtype
+from .utils import async_setup_module_entities, format_timestamp_iso, get_module_subtype
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,31 +39,15 @@ async def async_setup_entry(
     """Set up the BTicino binary sensor platform."""
     coordinator: BticinoIntercomCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
 
-    entities = []
-    if coordinator.data and "modules" in coordinator.data:
-        _LOGGER.debug("Binary Sensor Setup: Found %d modules in coordinator data.", len(coordinator.data["modules"]))
-        for module_id, module_data in coordinator.data["modules"].items():
-            subtype = get_module_subtype(module_data)
-
-            if subtype == SUBTYPE_EXTERNAL_UNIT:
-                _LOGGER.debug("Found external unit module: %s", module_id)
-                entities.append(BticinoCallBinarySensor(coordinator, module_id))
-            elif subtype:
-                _LOGGER.debug(
-                    "Binary Sensor Setup: Module %s subtype '%s' did not match expected external unit subtype.",
-                    module_id,
-                    subtype,
-                )
+    def _create_entity(module_id: str, module_data: dict[str, Any]) -> BinarySensorEntity | None:
+        if get_module_subtype(module_data) == SUBTYPE_EXTERNAL_UNIT:
+            return BticinoCallBinarySensor(coordinator, module_id)
+        return None
 
     # Add bridge "busy" sensor if bridge is available
-    if coordinator.main_device_id:
-        entities.append(BticinoBridgeBusySensor(coordinator))
+    bridge_sensors = [BticinoBridgeBusySensor(coordinator)] if coordinator.main_device_id else []
 
-    if not entities:
-        _LOGGER.debug("No BTicino binary sensor modules found")
-
-    cleanup_orphaned_entities(hass, entry.entry_id, "binary_sensor", entities)
-    async_add_entities(entities)
+    async_setup_module_entities(coordinator, "binary_sensor", async_add_entities, _create_entity, bridge_sensors)
 
 
 class BticinoCallBinarySensor(BticinoEntity, BinarySensorEntity):
