@@ -108,6 +108,11 @@ async def _wait_for_websocket_listener(listener_task: asyncio.Task[None], timeou
     return True
 
 
+def _sessions_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[list[dict]]:
+    """Return where the sessions open on the device are kept, for the next start to close."""
+    return Store(hass, 1, f"{DOMAIN}.sessions.{entry.entry_id}")
+
+
 def _create_push_client(auth_handler: AuthHandler, coordinator: BticinoIntercomCoordinator) -> WebsocketClient:
     """Return a push WebSocket client that hands every push to the coordinator."""
     return WebsocketClient(auth_handler=auth_handler, message_callback=coordinator._handle_websocket_message)
@@ -205,7 +210,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     account = AsyncAccount(auth_handler)
 
     # Create the signaling client for WebRTC (lazy-connected on first use)
-    signaling_client = SignalingClient(auth_handler=auth_handler)
+    sessions_store = _sessions_store(hass, entry)
+    left_open = await sessions_store.async_load() or []
+    signaling_client = SignalingClient(
+        auth_handler=auth_handler,
+        open_sessions=left_open,
+        on_sessions_changed=lambda sessions: sessions_store.async_delay_save(lambda: sessions),
+    )
 
     # Create the coordinator, passing signaling_client so it can wire
     # push-offer sessions for answer-mode WebRTC
@@ -256,6 +267,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Add the update listener
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+
+    async def _close_sessions_left_open() -> None:
+        """Connect once: the client then closes what the last run left open."""
+        try:
+            await signaling_client.ensure_connected()
+        except (PyBticinoException, OSError, TimeoutError) as err:
+            _LOGGER.warning("Could not close the video sessions left open; trying again at the next one: %s", err)
+
+    if left_open:
+        entry.async_create_background_task(hass, _close_sessions_left_open(), f"{DOMAIN} sessions left open")
 
     # Register debug service when integration logger is at DEBUG level.
     # For administrators only: a test ring starts the same automations as a
@@ -639,7 +660,8 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Clean up stored tokens and history when an entry is permanently removed."""
+    """Clean up what is stored when an entry is permanently removed."""
+    await _sessions_store(hass, entry).async_remove()
     token_store = Store(hass, TOKEN_STORAGE_VERSION, f"{DOMAIN}.tokens.{entry.entry_id}")
     await token_store.async_remove()
     history_store = EventHistoryStore(hass, entry.entry_id)
