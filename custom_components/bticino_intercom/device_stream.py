@@ -33,8 +33,7 @@ OPUS_SILENCE_FRAME = b"\xf8\xff\xfe"  # 20 ms 48 kHz Opus silence
 
 ANSWER_TIMEOUT_SECONDS = 20.0
 NO_VIDEO_TIMEOUT_SECONDS = 10.0
-
-_CODEC_LOCK = asyncio.Lock()
+MIN_VIDEO_FRAMES = 10
 
 
 def assert_aiortc_hooks() -> None:
@@ -42,7 +41,8 @@ def assert_aiortc_hooks() -> None:
     import aiortc
     import aiortc.codecs as codecs
     from aiortc import RTCDtlsTransport, RTCIceTransport, RTCRtpReceiver, RTCRtpSender
-    from aiortc.rtp import RtcpPacket, RtcpPsfbPacket
+    from aiortc.rtcrtpreceiver import StreamStatistics
+    from aiortc.rtp import RtcpPacket, RtcpPsfbPacket, RtcpSrPacket
 
     if aiortc.__version__ != AIORTC_VERSION:
         raise RuntimeError(f"Expected aiortc=={AIORTC_VERSION}, found {aiortc.__version__}")
@@ -52,15 +52,22 @@ def assert_aiortc_hooks() -> None:
         raise RuntimeError("RTCRtpReceiver._send_rtcp_pli signature changed")
     for obj, attr in (
         (RTCDtlsTransport, "_send_rtp"),
+        (RTCDtlsTransport, "_handle_rtp_data"),
         (RTCDtlsTransport, "_handle_rtcp_data"),
         (RTCDtlsTransport, "_setup_srtp"),
         (RTCIceTransport, "start"),
         (RtcpPacket, "parse"),
+        (StreamStatistics, "add"),
     ):
         if not callable(getattr(obj, attr, None)):
             raise RuntimeError(f"{obj.__name__}.{attr} missing")
-    if RtcpPsfbPacket is None or "_ssrc" not in inspect.getsource(RTCRtpSender.__init__):
-        raise RuntimeError("aiortc RTP sender/RTCP hooks changed")
+    if (
+        RtcpPsfbPacket is None
+        or RtcpSrPacket is None
+        or "_ssrc" not in inspect.getsource(RTCRtpSender.__init__)
+        or "__remote_streams" not in inspect.getsource(RTCRtpReceiver.__init__)
+    ):
+        raise RuntimeError("aiortc RTP sender/receiver/RTCP hooks changed")
     if not isinstance(codecs.CODECS, dict) or not isinstance(codecs.HEADER_EXTENSIONS, dict):
         raise RuntimeError("aiortc.codecs registries changed")
 
@@ -107,7 +114,7 @@ async def close_peer_connection(pc: Any) -> None:
                 ice_transports.add(ice)
     with suppress(Exception):
         await pc.close()
-    for delay in (0, 0.01):
+    for delay in (0, 0.01, 0.03):
         await asyncio.sleep(delay)
         for ice in ice_transports:
             with suppress(Exception):
@@ -151,8 +158,12 @@ class SessionMetrics:
     started_at: float = field(default_factory=time.monotonic)
     pkts_by_pt: Counter[int] = field(default_factory=Counter)
     bytes_by_pt: Counter[int] = field(default_factory=Counter)
+    unrouted_by_pt: Counter[int] = field(default_factory=Counter)
+    rtcp_sr: int = 0
+    rtcp_in: int = 0
     frames: int = 0
     keyframes: int = 0
+    sps_count: int = 0
     first_pkt_at: float | None = None
     first_keyframe_at: float | None = None
     pli_sent: int = 0
@@ -163,16 +174,16 @@ class SessionMetrics:
     srtp_profile: str = "none"
     ice_types: str = "none"
     audio_received: bool = False
-    video_received: bool = False
 
-    def observe_packet(
-        self, pt: int, ssrc: int, seq: int, size: int, *, is_video: bool, marker: bool, keyframe: bool
-    ) -> None:
+    def observe_raw_rtp(self, pt: int, ssrc: int, seq: int, size: int, *, routed: bool) -> None:
+        """Count every incoming RTP packet before the router (including unknown PTs)."""
         now = time.monotonic()
         if self.first_pkt_at is None:
             self.first_pkt_at = now
         self.pkts_by_pt[pt] += 1
         self.bytes_by_pt[pt] += size
+        if not routed:
+            self.unrouted_by_pt[pt] += 1
         key = (pt, ssrc)
         if (prev := self._last_seq.get(key)) is not None:
             delta = (seq - prev) & 0xFFFF
@@ -181,11 +192,16 @@ class SessionMetrics:
             elif delta == 0 or delta >= 0x8000:
                 seq = prev  # Duplicate or out-of-order.
         self._last_seq[key] = seq
+
+    def observe_media(self, *, is_video: bool, marker: bool, keyframe: bool, has_sps: bool = False) -> None:
+        """Record decoded-layer counters for routed video/audio RTP packets."""
         if is_video:
-            self.video_received = True
             if marker:
                 self.frames += 1
+            if has_sps:
+                self.sps_count += 1
             if keyframe:
+                now = time.monotonic()
                 self.keyframes += 1
                 if self.first_keyframe_at is None:
                     self.first_keyframe_at = now
@@ -194,6 +210,22 @@ class SessionMetrics:
                     self.pli_pending_at = None
         else:
             self.audio_received = True
+
+    def observe_packet(
+        self,
+        pt: int,
+        ssrc: int,
+        seq: int,
+        size: int,
+        *,
+        is_video: bool,
+        marker: bool,
+        keyframe: bool,
+        has_sps: bool = False,
+    ) -> None:
+        """Convenience helper combining raw RTP + media observation (used by unit tests)."""
+        self.observe_raw_rtp(pt, ssrc, seq, size, routed=True)
+        self.observe_media(is_video=is_video, marker=marker, keyframe=keyframe, has_sps=has_sps)
 
     def format_summary(self, ended_by: str) -> str:
         """Return a single anonymised log line (no ids, names, addresses or tokens)."""
@@ -204,13 +236,16 @@ class SessionMetrics:
         )
         pkts = ",".join(f"{pt}:{n}" for pt, n in sorted(self.pkts_by_pt.items())) or "none"
         nbytes = ",".join(f"{pt}:{n}" for pt, n in sorted(self.bytes_by_pt.items())) or "none"
+        unrouted = ",".join(f"{pt}:{n}" for pt, n in sorted(self.unrouted_by_pt.items())) or "none"
         pli_resp = ",".join(str(ms) for ms in self.pli_response_ms[:10]) or "none"
         return (
             f"BTicino relay session ended: seconds={elapsed} pkts_by_pt={{{pkts}}} bytes_by_pt={{{nbytes}}} "
-            f"frames={self.frames} keyframes={self.keyframes} first_pkt_ms={first_pkt} "
-            f"first_keyframe_ms={first_kf} pli_sent={self.pli_sent} pli_response_ms=[{pli_resp}] "
-            f"packets_lost={self.packets_lost} srtp_profile={self.srtp_profile} "
-            f"ice_types={self.ice_types} audio_received={self.audio_received} ended_by={ended_by}"
+            f"unrouted_by_pt={{{unrouted}}} rtcp_sr={self.rtcp_sr} rtcp_in={self.rtcp_in} "
+            f"frames={self.frames} keyframes={self.keyframes} sps={self.sps_count} "
+            f"first_pkt_ms={first_pkt} first_keyframe_ms={first_kf} pli_sent={self.pli_sent} "
+            f"pli_response_ms=[{pli_resp}] packets_lost={self.packets_lost} "
+            f"srtp_profile={self.srtp_profile} ice_types={self.ice_types} "
+            f"audio_received={self.audio_received} ended_by={ended_by}"
         )
 
 
@@ -272,9 +307,8 @@ class DeviceLiveSession:
         self._media_connected = asyncio.Event()
         self._answer_received = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
+        self._last_pli_at: float = 0.0
         self._closed = False
-        self._stopping = False
-        self._summary_logged = False
 
     @property
     def is_closed(self) -> bool:
@@ -296,15 +330,20 @@ class DeviceLiveSession:
             self._talk_queue.put_nowait(payload)
 
     def request_keyframe(self) -> None:
+        """Send RTCP PLI to the device, throttled to at most once per second."""
         if self._closed or self._video_rx is None or self._last_video_ssrc is None:
             return
+        now = time.monotonic()
+        if now - self._last_pli_at < 1.0:
+            return
+        self._last_pli_at = now
         self.metrics.pli_sent += 1
         if self.metrics.pli_pending_at is None:
-            self.metrics.pli_pending_at = time.monotonic()
+            self.metrics.pli_pending_at = now
         ssrc = self._last_video_ssrc
 
         async def _send() -> None:
-            with suppress(Exception):
+            with suppress(ConnectionError, OSError, RuntimeError):
                 await self._video_rx._send_rtcp_pli(ssrc)
 
         asyncio.get_running_loop().create_task(_send())
@@ -332,7 +371,6 @@ class DeviceLiveSession:
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
         from aiortc.sdp import candidate_from_sdp
 
-        assert_aiortc_hooks()
         pc = self._pc = RTCPeerConnection(RTCConfiguration(iceServers=build_ice_servers(self._ice_servers)))
 
         @pc.on("connectionstatechange")
@@ -351,27 +389,27 @@ class DeviceLiveSession:
                     await pc.addIceCandidate(parsed)
 
         try:
-            async with _CODEC_LOCK:
-                orig = (
+            pc.addTransceiver("audio", direction="sendrecv")
+            pc.addTransceiver("video", direction="recvonly")
+            self._hook_receivers(pc)
+            orig = (
+                codecs.CODECS["video"],
+                codecs.CODECS["audio"],
+                codecs.HEADER_EXTENSIONS["video"],
+                codecs.HEADER_EXTENSIONS["audio"],
+            )
+            try:
+                codecs.CODECS["video"], codecs.CODECS["audio"] = _device_codecs()
+                codecs.HEADER_EXTENSIONS["video"], codecs.HEADER_EXTENSIONS["audio"] = [], []
+                offer = await pc.createOffer()
+            finally:
+                (
                     codecs.CODECS["video"],
                     codecs.CODECS["audio"],
                     codecs.HEADER_EXTENSIONS["video"],
                     codecs.HEADER_EXTENSIONS["audio"],
-                )
-                try:
-                    codecs.CODECS["video"], codecs.CODECS["audio"] = _device_codecs()
-                    codecs.HEADER_EXTENSIONS["video"], codecs.HEADER_EXTENSIONS["audio"] = [], []
-                    pc.addTransceiver("audio", direction="sendrecv")
-                    pc.addTransceiver("video", direction="recvonly")
-                    self._hook_receivers(pc)
-                    await pc.setLocalDescription(await pc.createOffer())
-                finally:
-                    (
-                        codecs.CODECS["video"],
-                        codecs.CODECS["audio"],
-                        codecs.HEADER_EXTENSIONS["video"],
-                        codecs.HEADER_EXTENSIONS["audio"],
-                    ) = orig
+                ) = orig
+            await pc.setLocalDescription(offer)
 
             offer_sdp, local_cands = strip_candidates(pc.localDescription.sdp)
             answer_sdp: list[str] = []
@@ -417,13 +455,8 @@ class DeviceLiveSession:
             if not answer_sdp or self._closed:
                 raise RuntimeError("No SDP answer received")
 
-            async with _CODEC_LOCK:
-                orig_v, orig_a = codecs.CODECS["video"], codecs.CODECS["audio"]
-                try:
-                    codecs.CODECS["video"], codecs.CODECS["audio"] = _device_codecs()
-                    await pc.setRemoteDescription(RTCSessionDescription(answer_sdp[0], "answer"))
-                finally:
-                    codecs.CODECS["video"], codecs.CODECS["audio"] = orig_v, orig_a
+            await pc.setRemoteDescription(RTCSessionDescription(answer_sdp[0], "answer"))
+            self._hook_dtls_counters(pc)
 
             for cand in local_cands:
                 await self._signaling.send_candidate(candidate=cand, sdp_m_line_index=0, session_id=self.device_session)
@@ -435,54 +468,93 @@ class DeviceLiveSession:
                 loop.create_task(self._run_outgoing_audio()),
                 loop.create_task(self._run_no_video_watchdog()),
             ]
-        except Exception:
+        except BaseException:
             await self.stop("start_error", warn=True)
             raise
 
+    def _hook_dtls_counters(self, pc: Any) -> None:
+        """Count every RTP packet before RtpRouter and every incoming RTCP packet."""
+        from aiortc.rtp import RtcpPacket, RtcpSrPacket, RtpPacket
+
+        seen: set[int] = set()
+        for tr in pc.getTransceivers():
+            dtls = getattr(tr.receiver, "transport", None)
+            if dtls is None or id(dtls) in seen:
+                continue
+            seen.add(id(dtls))
+            orig_rtp = dtls._handle_rtp_data
+            orig_rtcp = dtls._handle_rtcp_data
+
+            async def _count_rtp(data: bytes, arrival_time_ms: int, _dtls=dtls, _orig=orig_rtp) -> None:
+                if not self._closed:
+                    try:
+                        pkt = RtpPacket.parse(data, _dtls._rtp_header_extensions_map)
+                    except ValueError:
+                        pkt = None
+                    if pkt is not None:
+                        routed = _dtls._rtp_router.route_rtp(pkt) is not None
+                        self.metrics.observe_raw_rtp(
+                            pkt.payload_type, pkt.ssrc, pkt.sequence_number, len(pkt.payload), routed=routed
+                        )
+                await _orig(data, arrival_time_ms)
+
+            async def _count_rtcp(data: bytes, _orig=orig_rtcp) -> None:
+                if not self._closed:
+                    try:
+                        pkts = RtcpPacket.parse(data)
+                    except ValueError:
+                        pkts = []
+                    for pkt in pkts:
+                        self.metrics.rtcp_in += 1
+                        if isinstance(pkt, RtcpSrPacket):
+                            self.metrics.rtcp_sr += 1
+                await _orig(data)
+
+            dtls._handle_rtp_data = _count_rtp
+            dtls._handle_rtcp_data = _count_rtcp
+
     def _hook_receivers(self, pc: Any) -> None:
+        from aiortc.rtcrtpreceiver import StreamStatistics
+
+        def _feed_rtcp_stats(receiver: Any, packet: Any, clock_rate: int) -> None:
+            streams = receiver._RTCRtpReceiver__remote_streams
+            if packet.ssrc not in streams:
+                streams[packet.ssrc] = StreamStatistics(clock_rate)
+            streams[packet.ssrc].add(packet)
+
         for tr in pc.getTransceivers():
             if tr.kind == "video":
                 self._video_rx = tr.receiver
+                video_rx = tr.receiver
 
-                async def _on_video_rtp(packet: Any, arrival_time_ms: int) -> None:
+                async def _on_video_rtp(packet: Any, arrival_time_ms: int, _rx=video_rx) -> None:
                     if self._closed:
                         return
+                    _feed_rtcp_stats(_rx, packet, 90000)
                     self._last_video_ssrc = packet.ssrc
                     kf, sps, pps = parse_h264_rtp(packet.payload)
                     if sps:
                         self._sps = sps
                     if pps:
                         self._pps = pps
-                    self.metrics.observe_packet(
-                        packet.payload_type,
-                        packet.ssrc,
-                        packet.sequence_number,
-                        len(packet.payload),
-                        is_video=True,
-                        marker=bool(packet.marker),
-                        keyframe=kf,
+                    self.metrics.observe_media(
+                        is_video=True, marker=bool(packet.marker), keyframe=kf, has_sps=sps is not None
                     )
                     self._on_video(packet)
 
-                tr.receiver._handle_rtp_packet = _on_video_rtp
+                video_rx._handle_rtp_packet = _on_video_rtp
             elif tr.kind == "audio":
                 self._audio_tx = tr.sender
+                audio_rx = tr.receiver
 
-                async def _on_audio_rtp(packet: Any, arrival_time_ms: int) -> None:
+                async def _on_audio_rtp(packet: Any, arrival_time_ms: int, _rx=audio_rx) -> None:
                     if self._closed:
                         return
-                    self.metrics.observe_packet(
-                        packet.payload_type,
-                        packet.ssrc,
-                        packet.sequence_number,
-                        len(packet.payload),
-                        is_video=False,
-                        marker=False,
-                        keyframe=False,
-                    )
+                    _feed_rtcp_stats(_rx, packet, 48000)
+                    self.metrics.observe_media(is_video=False, marker=False, keyframe=False)
                     self._on_audio(packet)
 
-                tr.receiver._handle_rtp_packet = _on_audio_rtp
+                audio_rx._handle_rtp_packet = _on_audio_rtp
 
     async def _run_outgoing_audio(self) -> None:
         from aiortc.rtp import HeaderExtensionsMap, RtpPacket
@@ -502,7 +574,7 @@ class DeviceLiveSession:
                 except asyncio.QueueEmpty:
                     payload = OPUS_SILENCE_FRAME
                 pkt = RtpPacket(payload_type=OPUS_PT, sequence_number=seq, timestamp=ts, ssrc=ssrc, payload=payload)
-                with suppress(Exception):
+                with suppress(ConnectionError, OSError, RuntimeError):
                     await transport._send_rtp(pkt.serialize(ext_map))
                 seq, ts = (seq + 1) & 0xFFFF, (ts + 960) & 0xFFFFFFFF
                 next_tick += 0.02
@@ -516,7 +588,7 @@ class DeviceLiveSession:
     async def _run_no_video_watchdog(self) -> None:
         try:
             await asyncio.sleep(self._no_video_timeout)
-            if not self._closed and not self.metrics.video_received:
+            if not self._closed and self.metrics.frames < MIN_VIDEO_FRAMES:
                 if self._on_no_video is not None:
                     self._on_no_video()
                 await self.stop("no_video_timeout", warn=True)
@@ -535,9 +607,9 @@ class DeviceLiveSession:
 
     async def stop(self, reason: str = "stopped", *, warn: bool = False) -> None:
         """Tear down the peer connection, log the summary, and terminate the device session."""
-        if self._stopping:
+        if self._closed:
             return
-        self._stopping = self._closed = True
+        self._closed = True
         self._answer_received.set()
         self._media_connected.set()
 
@@ -549,11 +621,9 @@ class DeviceLiveSession:
                     await task
         self._tasks.clear()
 
-        if not self._summary_logged:
-            self._summary_logged = True
-            self._capture_transport_info()
-            line = self.metrics.format_summary(reason)
-            (_LOGGER.warning if warn or not self.metrics.video_received else _LOGGER.info)("%s", line)
+        self._capture_transport_info()
+        line = self.metrics.format_summary(reason)
+        (_LOGGER.warning if warn or self.metrics.frames < MIN_VIDEO_FRAMES else _LOGGER.info)("%s", line)
 
         if self._pc is not None:
             pc, self._pc = self._pc, None

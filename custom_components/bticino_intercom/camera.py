@@ -404,7 +404,6 @@ class BticinoWebRTCCamera(_VisitorCamera):
     async def _async_stop_ha_stream(self) -> None:
         """Stop HA's Stream worker so it drops its RTSP connection immediately."""
         if self.stream is not None:
-            self.stream.dynamic_stream_settings.preload_stream = False
             await self.stream.stop()
 
     @property
@@ -910,10 +909,6 @@ class BticinoWebRTCCamera(_VisitorCamera):
         if ringing and not self._wants_to_talk(offer_sdp):
             send_message(WebRTCError(code="ringing", message="Somebody is at the door: answer to see the video"))
             return
-        if call is None and self._relay_hub is not None:
-            await self._relay_hub.async_handle_webrtc_offer(self._module_id, offer_sdp, session_id, send_message)
-            return
-
         if call is None and self._ended and utcnow() < self._ended[0]:
             send_message(self._ended[1])
             return
@@ -921,6 +916,12 @@ class BticinoWebRTCCamera(_VisitorCamera):
             if current.call and self.coordinator.is_open(current.call["session_id"]):
                 send_message(WebRTCError(code="busy", message="The call was answered on another screen"))
                 return
+            if call is None and self._relay_hub is not None:
+                self._fail(current, "replaced", "The video was opened on another screen", on_purpose=True)
+        if call is None and self._relay_hub is not None:
+            await self._relay_hub.async_handle_webrtc_offer(self._module_id, offer_sdp, session_id, send_message)
+            return
+        if current := self._viewer:
             self._fail(current, "replaced", "The video was opened on another screen", on_purpose=True)
 
         viewer = self._viewer = _Viewer(session_id, send_message, call)

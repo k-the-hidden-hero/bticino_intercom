@@ -768,6 +768,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Whether a screen here is answering the call."""
         return session_id in self._taken_sessions
 
+    def has_taken_call(self, module_id: str | None) -> bool:
+        """Whether a call answered in Home Assistant is open on this unit."""
+        call = self._active_calls.get(module_id)
+        return bool(call and call.get("session_id") in self._taken_sessions)
+
     def was_rejected(self, session_id: str | None) -> bool:
         """Whether the call was rejected from Home Assistant."""
         return session_id in self._rejected_sessions
