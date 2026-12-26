@@ -130,6 +130,15 @@ Things to know:
 - To answer a ring, use the BTicino card. While the doorbell rings, Home Assistant's player shows the visitor's photo and keeps its microphone button off (see [While the doorbell rings](#while-the-doorbell-rings)). When the live view was already open, pressing the microphone answers the call.
 - The browser limits below still apply: the intercom only works with Chromium-based browsers.
 
+### Experimental live video relay (Firefox, TV, HomeKit)
+
+By default, live video goes straight between the browser and the intercom. The integration options include an experimental **Relay live video for Firefox, TV and HomeKit** toggle (off by default). When enabled:
+
+- Home Assistant opens one live-view session on the intercom and shares it across any number of viewers, translating RTP payload types so Firefox and Home Assistant's own player can receive video and two-way audio.
+- Entrance cameras expose a local RTSP stream (`127.0.0.1` only) for Home Assistant's `stream` component, unlocking HLS, Cast/TV (`camera.play_stream`), HomeKit Bridge and `camera.record`.
+- Incoming calls are still answered directly between the browser and the intercom, and Call Home is unchanged.
+- Turning the option on installs `aiortc` on demand; if it cannot be installed or started, the integration logs a warning and falls back to the direct path.
+
 ### Light as Lock mode
 
 Some BTicino installations use the lighting relay instead of a dedicated lock module. Enable **"Use lighting relay as lock"** in the integration options to expose the light module as a lock entity.
