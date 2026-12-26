@@ -1022,6 +1022,27 @@ async def test_a_call_hung_up_right_after_the_answer_is_an_answered_one(hass, ho
     assert home.history()["event_type"] == EVENT_TYPE_ACCEPTED_CALL
 
 
+# --- An entrance that the cloud does not list (#128) --------------------------------
+
+
+async def test_a_ring_from_an_unlisted_entrance_rings_at_the_only_one(hass, home, ws_rtc_offer):
+    """The inner door of a building rings with an id that is not in the home."""
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    await home.push(_push(ws_rtc_offer, SESSION_ID, "inner-door"))
+    assert home.ringing().state == "on"
+    await home.open_camera("card")
+    home.signaling.send_answer.assert_awaited_once()
+    home.signaling.send_offer.assert_not_awaited()
+
+
+async def test_a_ring_from_an_unlisted_entrance_turns_on_no_wrong_doorbell(hass, home, ws_rtc_offer):
+    """With two entrances nothing says which one is meant, and the event still names it."""
+    events = async_capture_events(hass, f"{DOMAIN}_call")
+    await home.push(_push(ws_rtc_offer, SESSION_ID, "inner-door"))
+    assert [home.ringing(unit).state for unit in (EXTERNAL_UNIT_ID, EXTERNAL_UNIT_2_ID)] == ["off", "off"]
+    assert [event.data["module_id"] for event in events] == ["inner-door"]
+
+
 # --- The visitor's picture ---------------------------------------------------------
 
 
