@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.dt import utc_from_timestamp, utcnow
 from pybticino import PyBticinoException, SessionHandler, SignalingClient
+from pybticino.sdp import answer_with_offered
 from webrtc_models import RTCConfiguration, RTCIceCandidateInit, RTCIceServer
 
 try:  # Home Assistant 2026.11 and later
@@ -28,7 +29,7 @@ try:  # Home Assistant 2026.11 and later
 except ImportError:  # older releases have no native two-way audio
     CameraEntityCapabilities = None
 
-from .const import DOMAIN, SUBTYPE_EXTERNAL_UNIT
+from .const import DOMAIN, INCOMING_CALL_WAIT_SECONDS, SUBTYPE_EXTERNAL_UNIT
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
 from .history import draw_placeholder
@@ -46,10 +47,6 @@ ANSWER_TIMEOUT_SECONDS = 20
 # it needs far longer than a live-view offer. The device rings for ~30s (the
 # push events carry expiry=30); allow for that plus the pick-up.
 CALL_HOME_ANSWER_TIMEOUT_SECONDS = 60
-
-# How long an answered call waits for the incoming_call push and the browser's
-# media connection. Some devices (#137) and clients never report one of them.
-INCOMING_CALL_WAIT_SECONDS = 5
 
 # Home Assistant's player answers every error by opening the stream again after a
 # second. A view that was ended on purpose stays closed for this long, or two
@@ -988,7 +985,7 @@ class BticinoWebRTCCamera(_VisitorCamera):
         viewer.device_session = call_session
         self.coordinator.take_call(call_session)
         ack = await self._signaling.send_answer(
-            self.convert_offer_to_answer_sdp(answer_sdp),
+            answer_with_offered(self.convert_offer_to_answer_sdp(answer_sdp), device_offer),
             session_id=call_session,
             handler=self._session_handler(viewer, candidate_mlines=device_to_browser_ice),
         )

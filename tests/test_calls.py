@@ -20,10 +20,12 @@ from custom_components.bticino_intercom.const import (
     DATA_LAST_EVENT,
     DOMAIN,
     EVENT_CALL,
+    EVENT_LOGBOOK_ACCEPTED_CALL,
     EVENT_LOGBOOK_INCOMING_CALL,
     EVENT_LOGBOOK_MISSED_CALL,
     EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
+    EVENT_TYPE_REJECTED,
     EVENT_TYPE_TERMINATED,
 )
 from custom_components.bticino_intercom.coordinator import ANSWERED_ELSEWHERE_SECONDS
@@ -800,21 +802,29 @@ async def test_the_connection_is_checked_before_the_offer(home):
 # --- Rejecting ---------------------------------------------------------------------
 
 
+@pytest.fixture
+async def photo_arrives(home, ws_rtc_offer, ws_incoming_call):
+    """A ring whose incoming_call push has come: from then on the device can be told no."""
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+
+
+@pytest.mark.usefixtures("photo_arrives")
 async def test_reject_checks_the_connection_first(hass, home, ws_rtc_offer):
-    """On a dead one the hang-up is lost, and the house rings on while Home Assistant says it worked."""
+    """On a dead one the refusal is lost, and the house rings on while Home Assistant says it worked."""
     order = []
     home.signaling.ensure_ready.side_effect = lambda: order.append("connect")
-    home.signaling.send_terminate.side_effect = lambda **_kwargs: order.append("terminate")
-    await home.push(ws_rtc_offer)
+    home.signaling.refuse_call.side_effect = lambda *args: order.append(args)
 
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
 
-    assert order == ["connect", "terminate"]
+    offer = ws_rtc_offer["extra_params"]["data"]["session_description"]["sdp"]
+    assert order == ["connect", (SESSION_ID, offer)]
     assert home.coordinator.active_call is None
 
 
-async def test_a_failed_reject_says_so_and_keeps_the_ring(hass, home, ws_rtc_offer):
-    home.signaling.send_terminate.side_effect = PyBticinoException("not connected")
+async def test_a_reject_without_a_connection_says_so_and_keeps_the_ring(hass, home, ws_rtc_offer):
+    home.signaling.ensure_ready.side_effect = PyBticinoException("not connected")
     await home.push(ws_rtc_offer)
 
     with pytest.raises(HomeAssistantError):
@@ -824,13 +834,55 @@ async def test_a_failed_reject_says_so_and_keeps_the_ring(hass, home, ws_rtc_off
     assert home.coordinator.active_call is not None
 
 
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_refusal_the_device_does_not_take_says_so(hass, home):
+    home.signaling.refuse_call.side_effect = PyBticinoException("no ack")
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    assert home.ringing().state == "off"
+
+
+@pytest.mark.usefixtures("photo_arrives")
+async def test_the_bell_stops_before_the_device_is_done(hass, home):
+    """The refusal takes seconds, and a second tap must not start another one."""
+    states = []
+
+    async def refuse(*_args):
+        states.append(home.ringing().state)
+        await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+
+    home.signaling.refuse_call.side_effect = refuse
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    assert states == ["off"]
+
+
+async def test_a_reject_waits_for_the_push_the_device_wants_first(hass, home, ws_rtc_offer, ws_incoming_call):
+    """An automation can reject before the incoming_call push, and the device would drop it."""
+    await home.push(ws_rtc_offer)
+    reject = hass.async_create_task(hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True))
+    await asyncio.sleep(0.01)
+    home.signaling.refuse_call.assert_not_awaited()
+
+    await home.coordinator._handle_websocket_message(ws_incoming_call)
+    await reject
+    home.signaling.refuse_call.assert_awaited_once()
+
+
+async def test_reject_goes_on_without_a_push_that_never_comes(hass, home, ws_rtc_offer):
+    """An HDL bridge does not send it (#137)."""
+    await home.push(ws_rtc_offer)
+    with patch("custom_components.bticino_intercom.INCOMING_CALL_WAIT_SECONDS", 0.01):
+        await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    home.signaling.refuse_call.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("photo_arrives")
 async def test_reject_ends_the_ring_it_names(hass, home, ws_rtc_offer):
     """Two entrances ring, and the notification belongs to one of them."""
-    await home.push(ws_rtc_offer)
     await home.push(_push(ws_rtc_offer, OTHER_SESSION, EXTERNAL_UNIT_2_ID))
     await hass.services.async_call(DOMAIN, "reject_call", {"session_id": SESSION_ID}, blocking=True)
 
-    home.signaling.send_terminate.assert_awaited_once_with(session_id=SESSION_ID)
+    assert [call.args[0] for call in home.signaling.refuse_call.await_args_list] == [SESSION_ID]
     assert home.ringing(EXTERNAL_UNIT_ID).state == "off"
     assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
 
@@ -838,11 +890,15 @@ async def test_reject_ends_the_ring_it_names(hass, home, ws_rtc_offer):
     assert home.ringing(EXTERNAL_UNIT_2_ID).state == "on"
 
 
-async def test_rejecting_a_call_closes_the_screen_that_looks_at_it(hass, home, ws_rtc_offer):
-    await home.push(ws_rtc_offer)
+@pytest.mark.usefixtures("photo_arrives")
+async def test_rejecting_a_call_closes_the_screen_that_looks_at_it(hass, home):
+    """The screen has answered already: a second answer would be one too many."""
     messages = await home.open_camera("card")
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    await hass.async_block_till_done()
     assert _errors(messages) == ["call_ended"]
+    home.signaling.refuse_call.assert_not_awaited()
+    home.signaling.send_terminate.assert_awaited_once_with(SESSION_ID)
 
 
 async def test_reject_leaves_a_conversation_alone(hass, home, ws_rtc_offer, ws_accepted_call):
@@ -850,63 +906,90 @@ async def test_reject_leaves_a_conversation_alone(hass, home, ws_rtc_offer, ws_a
     await home.push(ws_rtc_offer)
     await home.push(_push(ws_accepted_call, SESSION_ID))
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
-    home.signaling.send_terminate.assert_not_awaited()
+    home.signaling.refuse_call.assert_not_awaited()
 
 
-async def test_a_call_answered_while_the_reject_connects_goes_on(hass, home, ws_rtc_offer, ws_accepted_call):
-    await home.push(ws_rtc_offer)
-
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_call_answered_while_the_reject_connects_goes_on(hass, home, ws_accepted_call):
     async def meanwhile():
         await home.coordinator._handle_websocket_message(_push(ws_accepted_call, SESSION_ID))
 
     home.signaling.ensure_ready.side_effect = meanwhile
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
-    home.signaling.send_terminate.assert_not_awaited()
+    home.signaling.refuse_call.assert_not_awaited()
     assert home.coordinator.active_call is not None
 
 
+@pytest.mark.usefixtures("photo_arrives")
+@pytest.mark.parametrize("step", ["ensure_ready", "refuse_call"])
 @pytest.mark.parametrize(
     ("push", "reason"), [("ws_rtc_terminate", "terminate"), ("ws_rtc_rescind", "rescind"), ("ws_rtc_offer", "new_call")]
 )
-async def test_a_call_that_ends_while_the_reject_goes_out_ends_once(hass, home, ws_rtc_offer, request, push, reason):
+async def test_a_call_that_ends_while_the_reject_goes_out_ends_once(hass, home, request, step, push, reason):
     """The push about it can be quicker than the rest of the action."""
     message = request.getfixturevalue(push)
     if reason == "new_call":
         message = _push(message, OTHER_SESSION)
-    await home.push(ws_rtc_offer)
     events = async_capture_events(hass, EVENT_CALL)
 
-    async def meanwhile(**_kwargs):
+    async def meanwhile(*_args):
         await home.coordinator._handle_websocket_message(message)
 
-    home.signaling.send_terminate.side_effect = meanwhile
+    getattr(home.signaling, step).side_effect = meanwhile
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     await hass.async_block_till_done()
 
-    assert [event for event in _call_events(events) if event[0] == "end"] == [("end", SESSION_ID, reason)]
+    ends = [event for event in _call_events(events) if event[0] == "end"]
+    assert ends == [("end", SESSION_ID, reason if step == "ensure_ready" else "rejected")]
     assert home.ringing().state == ("on" if reason == "new_call" else "off")
 
 
-async def test_reject_finds_the_ring_in_any_account(hass, home, ws_rtc_offer):
+@pytest.mark.usefixtures("photo_arrives")
+async def test_the_pushes_of_our_own_refusal_do_not_make_it_an_answered_call(
+    hass, home, ws_rtc_rescind, ws_accepted_call
+):
+    """The device is told no by taking the call: it reports one that was accepted."""
+    accepted = async_capture_events(hass, EVENT_LOGBOOK_ACCEPTED_CALL)
+
+    async def device(*_args):
+        await home.coordinator._handle_websocket_message(ws_rtc_rescind)
+        await home.coordinator._handle_websocket_message(ws_accepted_call)
+
+    home.signaling.refuse_call.side_effect = device
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert accepted == []
+    assert home.coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_TERMINATED
+    assert (home.history()["event_type"], home.history()["answered"]) == (EVENT_TYPE_REJECTED, False)
+
+    polled = {"type": "accepted_call", "session_id": SESSION_ID, "time": home.history()["timestamp"]}
+    await home.coordinator._backfill_history(
+        [{"module_id": EXTERNAL_UNIT_ID, "time": polled["time"], "subevents": [polled]}], {}
+    )
+    assert home.history()["event_type"] == EVENT_TYPE_REJECTED
+
+
+@pytest.mark.usefixtures("photo_arrives")
+async def test_reject_finds_the_ring_in_any_account(hass, home):
     idle = {"coordinator": Mock(ringing_call=Mock(return_value=None)), "signaling_client": Mock()}
-    await home.push(ws_rtc_offer)
     with patch.dict(hass.data, {DOMAIN: {"another account": idle, **hass.data[DOMAIN]}}):
         await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
-    home.signaling.send_terminate.assert_awaited_once_with(session_id=SESSION_ID)
+    home.signaling.refuse_call.assert_awaited_once()
 
 
-async def test_a_rejected_call_is_not_missed(hass, home, ws_rtc_offer, ws_missed_call):
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_rejected_call_is_not_missed(hass, home, ws_missed_call):
     """The cloud reports a call as missed when nobody talked, whoever ended it."""
-    await home.push(ws_rtc_offer)
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     missed = async_capture_events(hass, EVENT_LOGBOOK_MISSED_CALL)
     await home.push(ws_missed_call)
     assert missed == []
-    assert home.history()["event_type"] == EVENT_TYPE_TERMINATED
+    assert home.history()["event_type"] == EVENT_TYPE_REJECTED
 
 
-async def test_a_rejected_call_is_no_longer_the_last_event(hass, home, ws_rtc_offer):
-    await home.push(ws_rtc_offer)
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_rejected_call_is_no_longer_the_last_event(hass, home):
     assert home.coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_INCOMING_CALL
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     last_event = home.coordinator.data[DATA_LAST_EVENT]

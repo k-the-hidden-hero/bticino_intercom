@@ -536,7 +536,7 @@ async def test_reject_call_service(
     mock_signaling_client: AsyncMock,
     enable_custom_integrations: None,
 ) -> None:
-    """Test reject_call service terminates the active call."""
+    """Test reject_call service refuses the active call."""
     entry = await _setup_integration(
         hass,
         mock_config_entry,
@@ -557,6 +557,7 @@ async def test_reject_call_service(
             "sdp": "v=0",
         },
     )
+    coordinator.incoming_call_event("test-session").set()
 
     events = async_capture_events(hass, "bticino_intercom_call")
 
@@ -564,7 +565,7 @@ async def test_reject_call_service(
     await hass.async_block_till_done()
 
     assert coordinator.active_call is None
-    signaling_client.send_terminate.assert_called_once_with(session_id="test-session")
+    signaling_client.refuse_call.assert_called_once_with("test-session", "v=0")
     end_events = [e for e in events if e.data.get("type") == "end"]
     assert len(end_events) == 1
     assert end_events[0].data["reason"] == "rejected"
@@ -602,6 +603,7 @@ async def test_reject_call_without_session_terminates_nothing(
     await hass.services.async_call(DOMAIN, "reject_call", blocking=True)
     await hass.async_block_till_done()
 
+    signaling_client.refuse_call.assert_not_called()
     signaling_client.send_terminate.assert_not_called()
     assert coordinator.active_call is None
     end_events = [e for e in events if e.data.get("type") == "end"]

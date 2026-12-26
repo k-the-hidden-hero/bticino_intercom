@@ -35,6 +35,7 @@ from .const import (
     EVENT_TYPE_ANSWERED_ELSEWHERE,
     EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
+    EVENT_TYPE_REJECTED,
     EVENT_TYPE_TERMINATED,
     SIGNAL_CALL_RECEIVED,
     STATUS_PUSH_DEDUP_WINDOW,
@@ -757,6 +758,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Keep a call for the screen that is answering it."""
         self._taken_sessions.append(session_id)
 
+    def is_taken(self, session_id: str) -> bool:
+        """Whether a screen here is answering the call."""
+        return session_id in self._taken_sessions
+
     @callback
     def release_call(self, session_id: str) -> None:
         """Let another screen take a call that could not be answered.
@@ -805,9 +810,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """End a ring that was rejected from Home Assistant."""
         if session_id := call.get("session_id"):
             self._taken_sessions.append(session_id)  # The cloud may still call it missed.
-        if not any(other is call for other in self._active_calls.values()):
-            return  # Its end came as a push while the reject went out, and was told already.
-        self._end_call(call, "rejected", EVENT_TYPE_TERMINATED)
+        self._end_call(call, "rejected", EVENT_TYPE_REJECTED)
         self._announce_end(EVENT_TYPE_TERMINATED, call, call.get("device_id"), session_id)
         self.async_update_listeners()
 
@@ -912,6 +915,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 self._mark_session_closed(session_id)
                 self._close_history_event(session_id, EVENT_TYPE_MISSED_CALL)
             logbook_event, text = EVENT_LOGBOOK_MISSED_CALL, "Missed Call"
+        elif taken_here and call is None:
+            return False  # We took it to reject it, or hung up at once: it is over.
         else:
             _LOGGER.info("Call accepted for %s", device_name)
             # Somebody talks to the visitor: the call stays open until it ends.
