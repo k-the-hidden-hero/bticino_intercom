@@ -402,4 +402,5 @@ async def test_history_options_keep_their_defaults(hass: HomeAssistant, mock_set
         "history_enabled": True,
         "history_retention_days": 7,
         "history_max_events": 500,
+        "placeholder_color": "automatic",
     }

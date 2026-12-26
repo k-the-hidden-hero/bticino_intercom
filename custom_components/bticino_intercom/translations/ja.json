@@ -30,7 +30,8 @@
           "light_as_lock": "照明リレーをロックとして使用（代替設定）",
           "history_enabled": "通話履歴を保存（スナップショットとサムネイルをディスクに保存）",
           "history_retention_days": "通話を保存する日数",
-          "history_max_events": "保存する通話の最大件数"
+          "history_max_events": "保存する通話の最大件数",
+          "placeholder_color": "写真のない呼び出しに表示する画像の色"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "照明リレーをロックとして使用（代替設定）",
           "history_enabled": "通話履歴を保存（スナップショットとサムネイルをディスクに保存）",
           "history_retention_days": "通話を保存する日数",
-          "history_max_events": "保存する通話の最大件数"
+          "history_max_events": "保存する通話の最大件数",
+          "placeholder_color": "写真のない呼び出しに表示する画像の色"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}：インターホンがコマンドを実行しませんでした。{error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "自動（入口ごとに異なる色）",
+        "blue": "青",
+        "green": "緑",
+        "orange": "オレンジ",
+        "purple": "紫",
+        "red": "赤",
+        "gray": "グレー"
+      }
     }
   }
 }

@@ -30,7 +30,8 @@
           "light_as_lock": "使用照明继电器作为锁（替代设置）",
           "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
           "history_retention_days": "通话保留天数",
-          "history_max_events": "保存通话的最大数量"
+          "history_max_events": "保存通话的最大数量",
+          "placeholder_color": "无照片呼叫所显示图片的颜色"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "使用照明继电器作为锁（替代设置）",
           "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
           "history_retention_days": "通话保留天数",
-          "history_max_events": "保存通话的最大数量"
+          "history_max_events": "保存通话的最大数量",
+          "placeholder_color": "无照片呼叫所显示图片的颜色"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}：对讲机未执行该命令。{error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "自动（每个入口一种颜色）",
+        "blue": "蓝色",
+        "green": "绿色",
+        "orange": "橙色",
+        "purple": "紫色",
+        "red": "红色",
+        "gray": "灰色"
+      }
     }
   }
 }

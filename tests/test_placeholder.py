@@ -5,9 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from homeassistant.core import HomeAssistant
 from PIL import Image, ImageChops
 
-from custom_components.bticino_intercom.history import _fit_name, draw_placeholder
+from custom_components.bticino_intercom.const import DOMAIN, OPT_PLACEHOLDER_COLOR, PLACEHOLDER_COLORS
+from custom_components.bticino_intercom.history import EventHistoryStore, _fit_name, draw_placeholder
+
+from .conftest import _setup_integration
 
 LONG_NAME = "Videocamera Cancello Esterno Lato Strada Provinciale Numero Quarantadue"
 
@@ -57,3 +61,51 @@ def test_each_unit_keeps_its_colour() -> None:
     assert draw_placeholder("Front door") == draw_placeholder("Front door")
     assert _picture("Front door").getpixel((40, 40)) != _picture("Gate").getpixel((40, 40))
     assert _picture("Gate").getpixel((40, 40)) == pytest.approx((96, 65, 120), abs=2)
+
+
+def test_one_colour_for_every_entrance() -> None:
+    """The colour the user chose takes the place of each unit's own."""
+    corners = set()
+    for color in PLACEHOLDER_COLORS:
+        pictures = [
+            Image.open(io.BytesIO(draw_placeholder(name, color))).convert("RGB") for name in ("Gate", "Front door")
+        ]
+        assert pictures[0].getpixel((40, 40)) == pictures[1].getpixel((40, 40))
+        corners.add(pictures[0].getpixel((40, 40)))
+    assert len(corners) == len(PLACEHOLDER_COLORS)
+    red, green, blue = Image.open(io.BytesIO(draw_placeholder("Gate", "gray"))).convert("RGB").getpixel((40, 40))
+    assert red == green == blue
+
+
+async def test_the_chosen_colour_reaches_the_camera(hass: HomeAssistant, mock_setup_entry) -> None:
+    hass.config_entries.async_update_entry(mock_setup_entry, options={OPT_PLACEHOLDER_COLOR: "red"})
+    camera = next(c for c in hass.data["entity_components"]["camera"].entities if c.unique_id.endswith("_call_home"))
+    assert await camera.async_camera_image() == draw_placeholder("Call Home", "red")
+
+
+async def test_the_chosen_colour_reaches_the_history(hass: HomeAssistant, tmp_path) -> None:
+    with patch.object(hass.config, "path", side_effect=lambda *parts: str(tmp_path.joinpath(*parts))):
+        store = EventHistoryStore(hass, "entry_color", "red")
+        await store.async_load()
+        await store.async_record_call(
+            event_id="call", module_id="unit", module_name="Gate", snapshot_url=None, vignette_url=None
+        )
+        await store.async_close_call(event_id="call", event_type="terminated")
+    assert store.resolve_image_path("call", "snapshot").read_bytes() == draw_placeholder("Gate", "red")
+
+
+async def test_the_history_is_set_up_with_the_chosen_colour(
+    hass: HomeAssistant,
+    mock_config_entry,
+    mock_auth_handler,
+    mock_account,
+    mock_websocket_client,
+    mock_signaling_client,
+    enable_custom_integrations,
+) -> None:
+    mock_config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(mock_config_entry, options={OPT_PLACEHOLDER_COLOR: "green"})
+    entry = await _setup_integration(
+        hass, mock_config_entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+    )
+    assert hass.data[DOMAIN][entry.entry_id]["coordinator"].history._placeholder_color == "green"

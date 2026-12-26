@@ -41,6 +41,8 @@ from .const import (
     OPT_HISTORY_ENABLED,
     OPT_HISTORY_MAX_EVENTS,
     OPT_HISTORY_RETENTION_DAYS,
+    PLACEHOLDER_AUTOMATIC,
+    PLACEHOLDER_COLORS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -96,10 +98,11 @@ def _fit_name(name: str, room: int) -> tuple[str, Any] | None:
     return f"{name}...", font
 
 
-def draw_placeholder(name: str) -> bytes:
+def draw_placeholder(name: str, color_name: str = PLACEHOLDER_AUTOMATIC) -> bytes:
     """Draw somebody at the door, for a unit's call that has no photo.
 
-    Each unit has a colour of its own, so two entrances are easy to tell apart.
+    Each unit has a colour of its own, so two entrances are easy to tell apart,
+    unless the user chose one for all.
     """
     import io
 
@@ -108,10 +111,10 @@ def draw_placeholder(name: str) -> bytes:
 
     scale = 2  # Drawn larger, then reduced: that makes the edges smooth.
     size = (640 * scale, 480 * scale)
-    hue = zlib.crc32(name.encode()) % 360
+    hue, strength = PLACEHOLDER_COLORS.get(color_name, (zlib.crc32(name.encode()) % 360, 1))
 
     def color(saturation: int, lightness: int) -> str:
-        return f"hsl({hue}, {saturation}%, {lightness}%)"
+        return f"hsl({hue}, {saturation * strength}%, {lightness}%)"
 
     def box(*corners: int) -> list[int]:
         return [corner * scale for corner in corners]
@@ -135,8 +138,9 @@ def draw_placeholder(name: str) -> bytes:
 class EventHistoryStore:
     """Persist doorbell events with their associated images."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+    def __init__(self, hass: HomeAssistant, entry_id: str, placeholder_color: str = PLACEHOLDER_AUTOMATIC) -> None:
         """Initialize the store for a specific config entry."""
+        self._placeholder_color = placeholder_color
         self.hass = hass
         self.entry_id = entry_id
         self._store: Store[dict[str, Any]] = Store(
@@ -456,7 +460,7 @@ class EventHistoryStore:
         target = self._root / rel
 
         def _generate_and_write() -> None:
-            picture = draw_placeholder(module_name)
+            picture = draw_placeholder(module_name, self._placeholder_color)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(picture)
 

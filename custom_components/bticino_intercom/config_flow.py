@@ -27,6 +27,9 @@ from .const import (
     OPT_HISTORY_ENABLED,
     OPT_HISTORY_MAX_EVENTS,
     OPT_HISTORY_RETENTION_DAYS,
+    OPT_PLACEHOLDER_COLOR,
+    PLACEHOLDER_AUTOMATIC,
+    PLACEHOLDER_COLORS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,6 +63,15 @@ def _options_schema(current: Mapping[str, Any]) -> vol.Schema:
             vol.Optional(
                 OPT_HISTORY_MAX_EVENTS, default=current.get(OPT_HISTORY_MAX_EVENTS, HISTORY_DEFAULT_MAX_EVENTS)
             ): _whole_number(HISTORY_MAX_MAX_EVENTS),
+            vol.Optional(
+                OPT_PLACEHOLDER_COLOR, default=current.get(OPT_PLACEHOLDER_COLOR, PLACEHOLDER_AUTOMATIC)
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[PLACEHOLDER_AUTOMATIC, *PLACEHOLDER_COLORS],
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    translation_key="placeholder_color",
+                )
+            ),
         }
     )
 

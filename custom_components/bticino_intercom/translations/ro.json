@@ -30,7 +30,8 @@
           "light_as_lock": "Utilizați releul de iluminat ca încuietoare (configurație alternativă)",
           "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
           "history_retention_days": "Numărul de zile de păstrare a apelurilor",
-          "history_max_events": "Numărul maxim de apeluri salvate"
+          "history_max_events": "Numărul maxim de apeluri salvate",
+          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "Utilizați releul de iluminat ca încuietoare (configurație alternativă)",
           "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
           "history_retention_days": "Numărul de zile de păstrare a apelurilor",
-          "history_max_events": "Numărul maxim de apeluri salvate"
+          "history_max_events": "Numărul maxim de apeluri salvate",
+          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}: interfonul nu a executat comanda. {error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "Automată (câte una pentru fiecare intrare)",
+        "blue": "Albastru",
+        "green": "Verde",
+        "orange": "Portocaliu",
+        "purple": "Mov",
+        "red": "Roșu",
+        "gray": "Gri"
+      }
     }
   }
 }

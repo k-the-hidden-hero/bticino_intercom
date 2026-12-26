@@ -29,7 +29,13 @@ try:  # Home Assistant 2026.11 and later
 except ImportError:  # older releases have no native two-way audio
     CameraEntityCapabilities = None
 
-from .const import DOMAIN, INCOMING_CALL_WAIT_SECONDS, SUBTYPE_EXTERNAL_UNIT
+from .const import (
+    DOMAIN,
+    INCOMING_CALL_WAIT_SECONDS,
+    OPT_PLACEHOLDER_COLOR,
+    PLACEHOLDER_AUTOMATIC,
+    SUBTYPE_EXTERNAL_UNIT,
+)
 from .coordinator import BticinoIntercomCoordinator
 from .entity import BticinoEntity
 from .history import draw_placeholder
@@ -158,7 +164,12 @@ class _VisitorCamera(BticinoEntity, Camera):
                 return await self.hass.async_add_executor_job(path.read_bytes)
             except OSError as err:
                 _LOGGER.debug("Could not read the photo of the latest call: %s", err)
-        return await self.hass.async_add_executor_job(draw_placeholder, self.coordinator.calling_unit_name(call_id))
+        return await self._async_draw_placeholder(self.coordinator.calling_unit_name(call_id))
+
+    async def _async_draw_placeholder(self, name: str) -> bytes:
+        """Draw the picture of a unit without a photo, in the colour the user chose."""
+        color = self.coordinator.entry.options.get(OPT_PLACEHOLDER_COLOR, PLACEHOLDER_AUTOMATIC)
+        return await self.hass.async_add_executor_job(draw_placeholder, name, color)
 
     async def async_added_to_hass(self) -> None:
         """Remember what the picture shows from the start."""
@@ -1215,5 +1226,5 @@ class BticinoCallHomeCamera(BticinoWebRTCCamera):
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         """Return a static picture: the indoor monitor has no camera."""
         if self._poster is None:
-            self._poster = await self.hass.async_add_executor_job(draw_placeholder, "Call Home")
+            self._poster = await self._async_draw_placeholder("Call Home")
         return self._poster
