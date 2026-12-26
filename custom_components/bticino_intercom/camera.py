@@ -1213,7 +1213,7 @@ class BticinoCallHomeCamera(BticinoWebRTCCamera):
         self._poster: bytes | None = None
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
-        """Return a static 'VOICE ONLY' placeholder."""
+        """Return a static picture: the indoor monitor has no camera."""
         if self._poster is None:
-            self._poster = await self.hass.async_add_executor_job(draw_placeholder, "Call Home", "VOICE ONLY")
+            self._poster = await self.hass.async_add_executor_job(draw_placeholder, "Call Home")
         return self._poster

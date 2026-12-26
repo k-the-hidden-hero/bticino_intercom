@@ -81,7 +81,7 @@ The intercom sends its video to one client at a time, and as soon as one takes i
 
 - Everybody gets the visitor's photo, on the doorbell sensor, in the events and on the camera.
 - The video goes to whoever answers. With the [BTicino card](https://github.com/k-the-hidden-hero/bticino_ha_extras) that is the answer button.
-- A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing. When the call has no photo, it shows a picture that says "SOUND ONLY".
+- A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing. When the call has no photo, it shows a drawing of somebody at the door, with the entrance's name and a colour that each entrance keeps.
 - When the call was answered on one screen, the other screens say so.
 
 ### Automation Blueprints
