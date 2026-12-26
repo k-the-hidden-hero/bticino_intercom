@@ -126,6 +126,8 @@ class BticinoCallSensor(BticinoSensor):
             steps = [step for step in event.get("subevents") or [] if step.get("type") in CALL_STEPS]
             if steps:
                 steps.sort(key=lambda step: step.get("time") or 0)
+                if self.coordinator.was_rejected(steps[-1].get("session_id")):
+                    steps[-1] = {**steps[-1], "type": EVENT_TYPE_TERMINATED, "message": None}
                 # The last step may come without the pictures taken at the ring
                 pictures = {kind: step[kind] for step in steps for kind in PICTURES if step.get(kind)}
                 calls.append((event, {**steps[-1], **pictures}))

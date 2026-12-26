@@ -1,6 +1,7 @@
 """Calls from the push to the last screen that closes: who rings, who answers, how it ends."""
 
 import asyncio
+import time
 from copy import deepcopy
 from datetime import timedelta
 from itertools import pairwise
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCError
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from pybticino import PyBticinoException
 from pybticino.exceptions import ApiError
 from pytest_homeassistant_custom_component.common import async_capture_events, async_fire_time_changed
@@ -23,6 +25,7 @@ from custom_components.bticino_intercom.const import (
     EVENT_LOGBOOK_ACCEPTED_CALL,
     EVENT_LOGBOOK_INCOMING_CALL,
     EVENT_LOGBOOK_MISSED_CALL,
+    EVENT_TYPE_ACCEPTED_CALL,
     EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
     EVENT_TYPE_REJECTED,
@@ -30,7 +33,7 @@ from custom_components.bticino_intercom.const import (
 )
 from custom_components.bticino_intercom.coordinator import ANSWERED_ELSEWHERE_SECONDS
 
-from .conftest import EXTERNAL_UNIT_2_ID, EXTERNAL_UNIT_ID, SESSION_ID
+from .conftest import EXTERNAL_UNIT_2_ID, EXTERNAL_UNIT_ID, HOME_ID, SESSION_ID
 
 _AUDIO = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=setup:actpass\r\n"
 # A dashboard that shows the camera, and a card (or the talk button) that answers.
@@ -891,14 +894,14 @@ async def test_reject_ends_the_ring_it_names(hass, home, ws_rtc_offer):
 
 
 @pytest.mark.usefixtures("photo_arrives")
-async def test_rejecting_a_call_closes_the_screen_that_looks_at_it(hass, home):
-    """The screen has answered already: a second answer would be one too many."""
+async def test_a_call_that_a_screen_is_answering_goes_on(hass, home):
+    """Also before the device knows: whoever pressed answer is about to talk."""
     messages = await home.open_camera("card")
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     await hass.async_block_till_done()
-    assert _errors(messages) == ["call_ended"]
+    assert _errors(messages) == []
     home.signaling.refuse_call.assert_not_awaited()
-    home.signaling.send_terminate.assert_awaited_once_with(SESSION_ID)
+    home.signaling.send_terminate.assert_not_awaited()
 
 
 async def test_reject_leaves_a_conversation_alone(hass, home, ws_rtc_offer, ws_accepted_call):
@@ -994,6 +997,29 @@ async def test_a_rejected_call_is_no_longer_the_last_event(hass, home):
     await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
     last_event = home.coordinator.data[DATA_LAST_EVENT]
     assert (last_event["type"], last_event["session_id"]) == (EVENT_TYPE_TERMINATED, SESSION_ID)
+
+
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_rejected_call_is_not_listed_as_answered(hass, home):
+    """Rejecting takes the call, and the cloud says that the intercom accepted it."""
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    step = {"type": EVENT_TYPE_ACCEPTED_CALL, "time": time.time() + 5, "session_id": SESSION_ID, "message": "Accepted"}
+    home.coordinator.data["events_history"] = {HOME_ID: [{"id": "e1", "type": "outdoor", "subevents": [step]}]}
+    home.coordinator.async_update_listeners()
+    entities = {entry.unique_id: entry.entity_id for entry in er.async_get(hass).entities.values()}
+    last = hass.states.get(next(name for uid, name in entities.items() if uid.endswith("last_event_type")))
+    assert (last.state, last.attributes.get("message")) == (EVENT_TYPE_TERMINATED, None)
+    count = hass.states.get(next(name for uid, name in entities.items() if uid.endswith("call_count")))
+    assert (count.state, count.attributes["answered"]) == ("1", 0)
+
+
+async def test_a_call_hung_up_right_after_the_answer_is_an_answered_one(hass, home, ws_rtc_offer, ws_accepted_call):
+    """The cloud's word for it comes after the end of the call."""
+    await home.push(ws_rtc_offer)
+    await home.open_camera("card")
+    home.coordinator.hang_up_call(SESSION_ID)
+    await home.push(_push(ws_accepted_call, SESSION_ID))
+    assert home.history()["event_type"] == EVENT_TYPE_ACCEPTED_CALL
 
 
 # --- The visitor's picture ---------------------------------------------------------

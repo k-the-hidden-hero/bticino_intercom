@@ -356,12 +356,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             with suppress(TimeoutError):
                 async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
                     await coord.incoming_call_event(session_id).wait()
-            if not coord.is_waiting(session_id):
+            if coord.is_taken(session_id) or not coord.is_waiting(session_id):
                 return  # Answered or over meanwhile: this would hang up on somebody.
-            on_screen = coord.is_taken(session_id)
             coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
-            if not on_screen:  # The camera ends what it shows.
-                await sig.refuse_call(session_id, offer)
+            await sig.refuse_call(session_id, offer)
         except (PyBticinoException, OSError, TimeoutError) as err:
             raise HomeAssistantError(f"The call could not be rejected: {err}") from err
 

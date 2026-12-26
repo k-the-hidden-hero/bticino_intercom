@@ -156,6 +156,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         # Sessions of the calls a camera of ours took. Kept after the call: the
         # cloud may report it as missed seconds after it was hung up here.
         self._taken_sessions: deque[str] = deque(maxlen=TAKEN_SESSIONS_REMEMBERED)
+        # Calls rejected here. Rejecting takes the call, so the cloud calls it accepted.
+        self._rejected_sessions: deque[str] = deque(maxlen=TAKEN_SESSIONS_REMEMBERED)
         # Recently closed session_ids → datetime when they were closed.
         # Used to dedup duplicate terminate/rescind RTC pushes that Netatmo
         # broadcasts to every device registered for push notifications.
@@ -762,6 +764,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Whether a screen here is answering the call."""
         return session_id in self._taken_sessions
 
+    def was_rejected(self, session_id: str | None) -> bool:
+        """Whether the call was rejected from Home Assistant."""
+        return session_id in self._rejected_sessions
+
     @callback
     def release_call(self, session_id: str) -> None:
         """Let another screen take a call that could not be answered.
@@ -810,6 +816,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """End a ring that was rejected from Home Assistant."""
         if session_id := call.get("session_id"):
             self._taken_sessions.append(session_id)  # The cloud may still call it missed.
+            self._rejected_sessions.append(session_id)
         self._end_call(call, "rejected", EVENT_TYPE_REJECTED)
         self._announce_end(EVENT_TYPE_TERMINATED, call, call.get("device_id"), session_id)
         self.async_update_listeners()
@@ -915,8 +922,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 self._mark_session_closed(session_id)
                 self._close_history_event(session_id, EVENT_TYPE_MISSED_CALL)
             logbook_event, text = EVENT_LOGBOOK_MISSED_CALL, "Missed Call"
-        elif taken_here and call is None:
-            return False  # We took it to reject it, or hung up at once: it is over.
+        elif self.was_rejected(session_id):
+            return False
         else:
             _LOGGER.info("Call accepted for %s", device_name)
             # Somebody talks to the visitor: the call stays open until it ends.
