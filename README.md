@@ -135,7 +135,7 @@ Things to know:
 By default, live video goes straight between the browser and the intercom. The integration options include an experimental **Relay live video for Firefox, TV and HomeKit** toggle (off by default). When enabled:
 
 - Home Assistant opens one live-view session on the intercom and shares it across any number of viewers, translating RTP payload types so Firefox and Home Assistant's own player can receive video and two-way audio.
-- Entrance cameras expose a local RTSP stream (`127.0.0.1` only) for Home Assistant's `stream` component, unlocking HLS, Cast/TV (`camera.play_stream`), HomeKit Bridge and `camera.record`.
+- Entrance cameras expose a local RTSP stream (`127.0.0.1` only) carrying H264 video and Opus audio for Home Assistant's `stream` component, unlocking HLS, Cast/TV (`camera.play_stream`), HomeKit Bridge and `camera.record`. Because Home Assistant's `stream` component accepts only AAC and MP3 audio, HLS, Cast and `camera.record` have video only (no sound). HomeKit Bridge runs its own `ffmpeg` against the local RTSP stream and can decode/transcode Opus when audio is enabled in HomeKit (not yet verified on a real Apple Home hub).
 - Incoming calls are still answered directly between the browser and the intercom, and Call Home is unchanged.
 - Turning the option on installs `aiortc` on demand; if it cannot be installed or started, the integration logs a warning and falls back to the direct path.
 
