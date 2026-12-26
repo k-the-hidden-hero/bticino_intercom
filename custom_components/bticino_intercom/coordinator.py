@@ -808,6 +808,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         if not any(other is call for other in self._active_calls.values()):
             return  # Its end came as a push while the reject went out, and was told already.
         self._end_call(call, "rejected", EVENT_TYPE_TERMINATED)
+        self._announce_end(EVENT_TYPE_TERMINATED, call, call.get("device_id"), session_id)
         self.async_update_listeners()
 
     @callback

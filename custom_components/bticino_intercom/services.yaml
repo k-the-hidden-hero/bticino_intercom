@@ -1,6 +1,6 @@
 reject_call:
   name: Reject Call
-  description: Reject a ring, on every device where the intercom allows it. A call that somebody has already answered goes on.
+  description: Reject a ring from Home Assistant. The intercom and the phones can go on ringing until it ends by itself. A call that somebody has already answered goes on.
   fields:
     session_id:
       name: Session ID

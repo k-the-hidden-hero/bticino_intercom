@@ -22,6 +22,7 @@ from custom_components.bticino_intercom.const import (
     EVENT_CALL,
     EVENT_LOGBOOK_INCOMING_CALL,
     EVENT_LOGBOOK_MISSED_CALL,
+    EVENT_TYPE_INCOMING_CALL,
     EVENT_TYPE_MISSED_CALL,
     EVENT_TYPE_TERMINATED,
 )
@@ -902,6 +903,14 @@ async def test_a_rejected_call_is_not_missed(hass, home, ws_rtc_offer, ws_missed
     await home.push(ws_missed_call)
     assert missed == []
     assert home.history()["event_type"] == EVENT_TYPE_TERMINATED
+
+
+async def test_a_rejected_call_is_no_longer_the_last_event(hass, home, ws_rtc_offer):
+    await home.push(ws_rtc_offer)
+    assert home.coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_INCOMING_CALL
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    last_event = home.coordinator.data[DATA_LAST_EVENT]
+    assert (last_event["type"], last_event["session_id"]) == (EVENT_TYPE_TERMINATED, SESSION_ID)
 
 
 # --- The visitor's picture ---------------------------------------------------------
