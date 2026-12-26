@@ -934,6 +934,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             self.mark_call_answered(
                 session_id, EVENT_TYPE_ACCEPTED_CALL if taken_here else EVENT_TYPE_ANSWERED_ELSEWHERE
             )
+            if call is None and not taken_here:
+                # Its offer can still come, late, as a phone push: it must not ring.
+                self._mark_session_closed(session_id)
             logbook_event, text = EVENT_LOGBOOK_ACCEPTED_CALL, "Call Accepted"
 
         self.data[DATA_LAST_EVENT] = {

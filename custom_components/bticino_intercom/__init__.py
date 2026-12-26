@@ -375,11 +375,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coord.reject_call(ringing)
             return
         try:
-            await sig.ensure_ready()
             # The device drops what refuses a call before this push of its own.
             with suppress(TimeoutError):
                 async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
                     await coord.incoming_call_event(session_id).wait()
+            # Last, or a connection lost meanwhile would fail after the bell has stopped.
+            await sig.ensure_ready()
             if coord.is_taken(session_id) or not coord.is_waiting(session_id):
                 return  # Answered or over meanwhile: this would hang up on somebody.
             coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
