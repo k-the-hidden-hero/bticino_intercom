@@ -68,7 +68,7 @@ def is_photo(file: str | None) -> bool:
 
 
 def _fit_name(name: str, room: int) -> tuple[str, Any] | None:
-    """Return a unit's name as it fits in the room, and its font.
+    """Return a unit's name as it fits in the room, on two lines at most, and its font.
 
     None when the font can't write it: it would come out as empty boxes.
     """
@@ -85,24 +85,39 @@ def _fit_name(name: str, room: int) -> tuple[str, Any] | None:
         except (ImportError, OSError):
             return ImageFont.load_default(size)
 
-    font = font_at(40)
+    font = font_at(24)
     missing = bytes(font.getmask("\uffff"))
     if not name.strip() or any(bytes(font.getmask(letter)) == missing for letter in name if not letter.isspace()):
         return None
-    for size in range(40, 20, -2):
+    lines: list[str] = []
+    for size in range(24, 14, -2):
         font = font_at(size)
-        if font.getlength(name) <= room:
-            return name, font
-    while font.getlength(f"{name}...") > room:
-        name = name[:-1].rstrip()
-    return f"{name}...", font
+        lines = [""]
+        for word in name.split():
+            longer = f"{lines[-1]} {word}".strip()
+            if font.getlength(longer) <= room:
+                lines[-1] = longer
+            else:
+                lines.append(word)
+        lines = [line for line in lines if line]
+        if len(lines) <= 2 and all(font.getlength(line) <= room for line in lines):
+            return "\n".join(lines), font
+    lines = [lines[0], " ".join(lines[1:])] if len(lines) > 1 else lines
+    for number, line in enumerate(lines):
+        if font.getlength(line) > room:
+            while font.getlength(f"{line}...") > room:
+                line = line[:-1].rstrip()
+            lines[number] = f"{line}..."
+    return "\n".join(lines), font
 
 
 def draw_placeholder(name: str, color_name: str = PLACEHOLDER_AUTOMATIC) -> bytes:
-    """Draw somebody at the door, for a unit's call that has no photo.
+    """Draw a visitor and the unit's name, for a call that has no photo.
 
     Each unit has a colour of its own, so two entrances are easy to tell apart,
-    unless the user chose one for all.
+    unless the user chose one for all. Everything is in the middle, 240 pixels
+    wide: a frame of another shape crops the picture, and the card's kiosk writes
+    above and below.
     """
     import io
 
@@ -112,6 +127,9 @@ def draw_placeholder(name: str, color_name: str = PLACEHOLDER_AUTOMATIC) -> byte
     scale = 2  # Drawn larger, then reduced: that makes the edges smooth.
     size = (640 * scale, 480 * scale)
     hue, strength = PLACEHOLDER_COLORS.get(color_name, (zlib.crc32(name.encode()) % 360, 1))
+    fitted = _fit_name(name, 240)
+    below = 10 + 28 * (fitted[0].count("\n") + 1) if fitted else 0
+    top = 202 - below // 2  # The name and the visitor are centred together.
 
     def color(saturation: int, lightness: int) -> str:
         return f"hsl({hue}, {saturation * strength}%, {lightness}%)"
@@ -119,17 +137,19 @@ def draw_placeholder(name: str, color_name: str = PLACEHOLDER_AUTOMATIC) -> byte
     def box(*corners: int) -> list[int]:
         return [corner * scale for corner in corners]
 
-    top, bottom = Image.new("RGB", size, color(30, 38)), Image.new("RGB", size, color(25, 16))
-    img = Image.composite(bottom, top, Image.linear_gradient("L").resize(size))
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle(box(192, 80, 448, 520), 12 * scale, fill=color(20, 24))  # The door
-    draw.ellipse(box(260, 164, 380, 284), fill=color(18, 52))
-    draw.rounded_rectangle(box(256, 300, 384, 600), 52 * scale, fill=color(18, 46))
+    light, dark = Image.new("RGB", size, color(30, 38)), Image.new("RGB", size, color(25, 16))
+    img = Image.composite(dark, light, Image.linear_gradient("L").resize(size))
+    visitor = Image.new("RGB", size, color(20, 24))
+    draw = ImageDraw.Draw(visitor)
+    draw.ellipse(box(306, top + 13, 334, top + 41), fill=color(18, 52))
+    draw.rounded_rectangle(box(297, top + 45, 343, top + 107), 20 * scale, fill=color(18, 46))
+    frame = Image.new("L", size)
+    ImageDraw.Draw(frame).ellipse(box(282, top, 358, top + 76), fill=255)
+    img.paste(visitor, mask=frame)
     img = img.resize((640, 480), Image.Resampling.LANCZOS)
-    if fitted := _fit_name(name, 580):
-        shade = Image.linear_gradient("L").resize((640, 170)).point(lambda level: level * 7 // 10)
-        img.paste((0, 0, 0), (0, 310), shade)
-        ImageDraw.Draw(img).text((320, 436), fitted[0], fill=(240, 240, 240), font=fitted[1], anchor="mm")
+    if fitted:
+        middle = (320, top + 76 + 10 + (below - 10) // 2)
+        ImageDraw.Draw(img).text(middle, fitted[0], (240, 240, 240), fitted[1], "mm", align="center")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()

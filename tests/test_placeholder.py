@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant
-from PIL import Image, ImageChops
+from PIL import Image
 
 from custom_components.bticino_intercom.const import DOMAIN, OPT_PLACEHOLDER_COLOR, PLACEHOLDER_COLORS
 from custom_components.bticino_intercom.history import EventHistoryStore, _fit_name, draw_placeholder
@@ -21,39 +21,49 @@ def _picture(name: str) -> Image.Image:
 
 
 @pytest.mark.parametrize("name", ["Gate", "Videocamera Cancello Esterno", LONG_NAME, "\u9580\u53e3", ""])
-def test_somebody_is_at_the_door(name: str) -> None:
+def test_the_visitor_is_there(name: str) -> None:
+    """In the middle together with the name, or alone."""
     picture = _picture(name)
     assert picture.size == (640, 480)
-    wall, door, head, body = (picture.getpixel(at) for at in ((40, 240), (220, 240), (320, 224), (320, 330)))
-    assert len({wall, door, head, body}) == 4
-    assert sum(door) < sum(body) < sum(head)
+    lines = fitted[0].count("\n") + 1 if (fitted := _fit_name(name, 240)) else 0
+    top = {0: 202, 1: 183, 2: 169}[lines]
+    points = ((40, 240), (290, top + 38), (320, top + 27), (320, top + 65))
+    wall, frame, head, body = (picture.getpixel(at) for at in points)
+    assert len({wall, frame, head, body}) == 4
+    assert sum(frame) < sum(body) < sum(head)
+
+
+@pytest.mark.parametrize(
+    "name", ["Gate", "Videocamera Cancello Esterno", LONG_NAME, "Donaudampfschifffahrtsgesellschaft"]
+)
+def test_a_name_fits(name: str) -> None:
+    """On two lines at most, and shortened only when that is not enough."""
+    text, font = _fit_name(name, 240)
+    lines = text.split("\n")
+    assert len(lines) <= 2
+    assert all(font.getlength(line) <= 240 for line in lines)
+    assert name.startswith(" ".join(lines).removesuffix("..."))
 
 
 @pytest.mark.parametrize("name", ["Gate", "Videocamera Cancello Esterno", LONG_NAME])
-def test_the_name_is_never_cut_off_at_the_edge(name: str) -> None:
-    text, font = _fit_name(name, 580)
-    assert font.getlength(text) <= 580
-    assert name.startswith(text.removesuffix("..."))
-    # What is written changes the picture, but not at its sides
-    caption = ImageChops.difference(
-        _picture(name).crop((0, 400, 640, 480)), _picture("\u9580").crop((0, 400, 640, 480))
-    )
-    assert caption.getbbox() is not None
-    picture = _picture(name)
-    for x in (10, 629):
-        assert sum(picture.getpixel((x, 436))) < 200
+def test_the_card_shows_the_whole_name(name: str) -> None:
+    """Its 100X drawing cuts above and below, an upright kiosk at the sides, and the kiosk has controls on both ends."""
+    letters = _picture(name).convert("L").point(lambda level: 255 if level > 200 else 0)
+    left, top, right, bottom = letters.getbbox()
+    assert left >= 176 and right <= 464
+    assert top >= 152 and bottom <= 337
 
 
 def test_a_name_that_the_font_cannot_write_is_left_out() -> None:
     """Empty boxes would say less than the colour does."""
-    assert _fit_name("\u9580\u53e3", 580) is None
-    assert _fit_name(" ", 580) is None
+    assert _fit_name("\u9580\u53e3", 240) is None
+    assert _fit_name(" ", 240) is None
 
 
 def test_the_picture_does_not_need_the_interface_s_font(tmp_path) -> None:
     """The font belongs to another package, which can move it."""
     with patch.dict("sys.modules", hass_frontend=SimpleNamespace(where=lambda: tmp_path)):
-        assert _fit_name("Gate", 580) is not None
+        assert _fit_name("Gate", 240) is not None
 
 
 def test_each_unit_keeps_its_colour() -> None:
