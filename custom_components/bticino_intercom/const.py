@@ -32,6 +32,7 @@ DEFAULT_NAME = "BTicino Classe 100X/300X"
 EVENT_TYPE_INCOMING_CALL = "incoming_call"
 EVENT_TYPE_ANSWERED_ELSEWHERE = "answered_elsewhere"
 EVENT_TYPE_TERMINATED = "terminated"
+EVENT_TYPE_REJECTED = "rejected"
 EVENT_TYPE_MISSED_CALL = "missed_call"
 EVENT_TYPE_ACCEPTED_CALL = "accepted_call"
 
@@ -88,3 +89,8 @@ HISTORY_MAX_MAX_EVENTS = 5000
 OPT_HISTORY_ENABLED = "history_enabled"
 OPT_HISTORY_RETENTION_DAYS = "history_retention_days"
 OPT_HISTORY_MAX_EVENTS = "history_max_events"
+
+# How long a call waits for the bridge's incoming_call push before it is taken
+# or rejected, and an answered one for the browser's media connection. Some
+# devices (#137) and clients never report one of them.
+INCOMING_CALL_WAIT_SECONDS = 5

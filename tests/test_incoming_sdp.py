@@ -136,6 +136,19 @@ async def test_incoming_exchange_uses_each_peers_mid_namespace_and_complementary
     signaling.send_offer.assert_not_awaited()
 
 
+async def test_the_device_gets_only_the_formats_it_offered(incoming_camera):
+    """After any other answer a BNC1 sends video that the browser cannot use."""
+    camera, signaling = incoming_camera
+    number_of_the_device = "a=rtpmap:96 H264/90000\r\na=extmap:1 urn:ietf:params:rtp-hdrext:toffset\r\n"
+    offer = BROWSER_OFFER.replace("SAVPF 102", "SAVPF 102 96") + number_of_the_device
+    await camera.async_handle_async_webrtc_offer(offer, "ha-1", lambda _message: None)
+
+    video = signaling.send_answer.call_args.args[0].split("m=video", 1)[1].split("m=audio", 1)[0]
+    assert video.startswith(" 9 UDP/TLS/RTP/SAVPF 96\r\n")
+    assert "102" not in video
+    assert "extmap" not in video
+
+
 async def test_buffered_and_live_ice_use_the_bundle_transport_on_both_peers(incoming_camera):
     from homeassistant.components.camera.webrtc import WebRTCCandidate
     from webrtc_models import RTCIceCandidateInit

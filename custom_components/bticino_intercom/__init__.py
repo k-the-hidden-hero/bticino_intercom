@@ -44,6 +44,7 @@ from pybticino.exceptions import PyBticinoException
 from .auth import async_with_reauth
 from .const import (
     DOMAIN,
+    INCOMING_CALL_WAIT_SECONDS,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
     TOKEN_STORAGE_VERSION,
@@ -344,19 +345,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         else:
             _LOGGER.debug("reject_call: nobody is ringing")
             return
-        if ringing.get("session_id") and ringing.get("sdp"):
-            # Name the call's own session: without an id the signaling client
-            # falls back to its most recent one, which may be a live view.
-            try:
-                await sig.ensure_ready()
-                if not coord.is_waiting(ringing["session_id"]):
-                    return  # Answered or over meanwhile: this would hang up on somebody.
-                await sig.send_terminate(session_id=ringing["session_id"])
-            except (PyBticinoException, OSError, TimeoutError) as err:
-                raise HomeAssistantError(f"The call could not be rejected: {err}") from err
-        else:
-            _LOGGER.debug("reject_call: the bridge sent no offer to terminate, only Home Assistant stops ringing")
-        coord.reject_call(ringing)
+        session_id, offer = ringing.get("session_id"), ringing.get("sdp")
+        if not (session_id and offer):
+            _LOGGER.debug("reject_call: the bridge sent no offer to refuse, only Home Assistant stops ringing")
+            coord.reject_call(ringing)
+            return
+        try:
+            await sig.ensure_ready()
+            # The device drops what refuses a call before this push of its own.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(INCOMING_CALL_WAIT_SECONDS):
+                    await coord.incoming_call_event(session_id).wait()
+            if coord.is_taken(session_id) or not coord.is_waiting(session_id):
+                return  # Answered or over meanwhile: this would hang up on somebody.
+            coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
+            await sig.refuse_call(session_id, offer)
+        except (PyBticinoException, OSError, TimeoutError) as err:
+            raise HomeAssistantError(f"The call could not be rejected: {err}") from err
 
     hass.services.async_register(DOMAIN, "reject_call", _async_reject_call)
 
