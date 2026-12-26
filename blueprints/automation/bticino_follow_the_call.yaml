@@ -1,0 +1,346 @@
+blueprint:
+  name: BTicino Doorbell Notification that Follows the Call
+  description: >-
+    One notification for the whole call, on all the phones you choose. It rings
+    with the visitor's photo and with the buttons to answer, open the door and
+    reject. When somebody answers it says so on the other phones, when nobody
+    does it becomes a missed call, and after a reject it goes away everywhere.
+    "Open" can use the "Open calling entrance" button, which opens the entrance
+    that rings, also where no lock in Home Assistant opens the street door.
+    Works for every entrance of the home. Needs BTicino Intercom 2.0.5 or newer.
+  domain: automation
+  source_url: https://github.com/k-the-hidden-hero/bticino_intercom/blob/main/blueprints/automation/bticino_follow_the_call.yaml
+  input:
+    phones:
+      name: Phones
+      description: The phones with the Home Assistant app that ring together.
+      selector:
+        device:
+          multiple: true
+          filter:
+            - integration: mobile_app
+    door:
+      name: What "Open" uses (optional)
+      description: >-
+        "Open calling entrance" opens the entrance that rings, and only while it
+        rings or talks. A lock always opens its own door. Without a choice there
+        is no "Open" button.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: button
+              integration: bticino_intercom
+            - domain: lock
+    dashboard:
+      name: Dashboard with the BTicino card (optional)
+      description: >-
+        Its path, for example /lovelace/intercom. "Answer" opens it, and the card
+        answers the call. Without it there is no "Answer" button.
+      default: ""
+      selector:
+        text:
+    loud:
+      name: Ring like a phone call
+      description: >-
+        On, the phones ring aloud, also on silent. Off, they vibrate and show the
+        notification at once.
+      default: true
+      selector:
+        boolean:
+    texts:
+      name: Texts
+      description: Change them for a notification in your language.
+      icon: mdi:translate
+      collapsed: true
+      input:
+        title:
+          name: Title
+          default: Doorbell
+          selector:
+            text:
+        ring_text:
+          name: Somebody rings
+          default: Somebody is at the door
+          selector:
+            text:
+        answered_text:
+          name: Somebody answered
+          default: Somebody answered the door
+          selector:
+            text:
+        missed_text:
+          name: Nobody answered
+          default: You missed a call at the door
+          selector:
+            text:
+        not_opened_text:
+          name: The door did not open
+          default: The door did not open
+          selector:
+            text:
+        answer_label:
+          name: Answer button
+          default: Answer
+          selector:
+            text:
+        open_label:
+          name: Open button
+          default: Open
+          selector:
+            text:
+        reject_label:
+          name: Reject button
+          default: Reject
+          selector:
+            text:
+        retry_label:
+          name: Try again button
+          default: Try again
+          selector:
+            text:
+
+# One run follows the ring, and every tap has a run of its own: a tap is never
+# lost while a notification is on its way.
+mode: parallel
+max: 10
+
+trigger:
+  - platform: event
+    event_type: bticino_intercom_call
+    event_data:
+      type: ring
+    id: ring
+  - platform: event
+    event_type: mobile_app_notification_action
+    id: tap
+
+variables:
+  phone_ids: !input phones
+  door: !input door
+  dashboard: !input dashboard
+  loud: !input loud
+  title: !input title
+  ring_text: !input ring_text
+  answered_text: !input answered_text
+  missed_text: !input missed_text
+  not_opened_text: !input not_opened_text
+  answer_label: !input answer_label
+  open_label: !input open_label
+  reject_label: !input reject_label
+  retry_label: !input retry_label
+  # Two automations from this blueprint must not act on each other's buttons
+  ours: "BTICINO_CALL_{{ (this.entity_id | md5)[:8] }}_"
+  # The notification service of each phone, as the app registers it
+  services: >-
+    {% set ns = namespace(names=[]) %}
+    {% for name in phone_ids | map('device_attr', 'name') | reject('none') %}
+      {% set ns.names = ns.names + ['notify.' ~ (('mobile_app_' ~ name) | slugify)] %}
+    {% endfor %}
+    {{ ns.names }}
+
+condition:
+  - condition: template
+    value_template: "{{ trigger.id == 'ring' or (trigger.event.data.action | default('')).startswith(ours) }}"
+
+action:
+  - variables:
+      tap: "{{ (trigger.event.data.action | default('') | replace(ours, '')).split('_') if trigger.id == 'tap' else [] }}"
+      # The entrance: each has a notification of its own
+      entrance: "{{ tap[0] if tap else ((trigger.event.data.module_id or '') | md5)[:8] }}"
+      tag: "{{ ours | lower }}{{ entrance }}"
+      loudness: >-
+        {{ {'channel': 'alarm_stream',
+            'push': {'interruption-level': 'critical', 'sound': {'name': 'default', 'critical': 1, 'volume': 1.0}}}
+           if loud else
+           {'channel': 'bticino_call_vibrate', 'vibrationPattern': '0, 1000, 500, 1000, 500, 1000, 500, 1000',
+            'push': {'interruption-level': 'time-sensitive'}} }}
+
+  - choose:
+      # --- Somebody rings: follow the call until it is over ---
+      - conditions: "{{ trigger.id == 'ring' }}"
+        sequence:
+          - variables:
+              session_id: "{{ trigger.event.data.session_id or '' }}"
+              camera: "{{ trigger.event.data.camera_entity_id or '' }}"
+              # An entrance that is not among the devices has its address for a name
+              where: >-
+                {{ trigger.event.data.module_name or ''
+                   if trigger.event.data.module_name != trigger.event.data.module_id else '' }}
+              # The call sensor of this entrance is on for as long as it rings.
+              # An entrance that is not among the devices has none.
+              sensor: >-
+                {{ states.binary_sensor | selectattr('attributes.ringing', 'defined')
+                   | selectattr('attributes.module_id', 'defined')
+                   | selectattr('attributes.module_id', 'eq', trigger.event.data.module_id)
+                   | map(attribute='entity_id') | first | default('') }}
+              page: "{{ '/' ~ dashboard.lstrip('/') if dashboard else '' }}"
+              answer: "{{ page ~ ('&' if '?' in page else '?') ~ 'answer=' ~ camera if page and camera else '' }}"
+              buttons: >-
+                {{ ([{'action': 'URI', 'title': answer_label, 'uri': answer}] if answer else [])
+                   + ([{'action': ours ~ entrance ~ '_' ~ (now().timestamp() | int) ~ '_OPEN', 'title': open_label}]
+                      if door else [])
+                   + [{'action': ours ~ entrance ~ '_' ~ session_id ~ '_REJECT', 'title': reject_label}] }}
+              call: ringing
+              photo: false
+              first: true
+
+          - alias: "Show each step of the call, then wait for the next one"
+            repeat:
+              while: "{{ call in ['ringing', 'answered', 'missed', 'over'] }}"
+              sequence:
+                - variables:
+                    sent_at: "{{ now().timestamp() }}"
+                - alias: "Every phone shows the same"
+                  repeat:
+                    for_each: "{{ services }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        continue_on_error: true
+                        data:
+                          title: "{{ title }}"
+                          message: >-
+                            {% if call == 'over' %}clear_notification{% else -%}
+                            {{ {'ringing': ring_text, 'answered': answered_text, 'missed': missed_text}[call] }}
+                            {{- ' (' ~ where ~ ')' if where }}{% endif %}
+                          data: >-
+                            {% set look = dict({'importance': 'high', 'sticky': true, 'actions': buttons}, **loudness)
+                               if call == 'ringing' else {'importance': 'low', 'channel': 'bticino_call_status'} %}
+                            {% set look = look if first else
+                               dict(look, **{'alert_once': true, 'push': {'interruption-level': 'passive'}}) %}
+                            {% set look = dict(look, **{'image': '/api/camera_proxy/' ~ camera ~ '?call=' ~ session_id})
+                               if photo and camera else look %}
+                            {% set look = dict(look, **{'clickAction': page, 'url': page}) if page else look %}
+                            {{ dict(look, **{'tag': tag, 'ttl': 0, 'priority': 'high'}) }}
+                - choose:
+                    - alias: "That was the last step"
+                      conditions: "{{ call != 'ringing' }}"
+                      sequence:
+                        - variables:
+                            call: done
+                    # A tap in that moment reaches its own run, but not the wait below
+                    - alias: "The ring ended, or a button was tapped, while the notification was on its way"
+                      conditions: >-
+                        {{ (sensor and not is_state(sensor, 'on'))
+                           or as_timestamp(state_attr(this.entity_id, 'last_triggered'), 0) > sent_at }}
+                      sequence:
+                        - variables:
+                            call: over
+                            first: false
+                    - alias: "The photo came while the notification was on its way"
+                      conditions: "{{ not photo and (state_attr(sensor, 'ringing') or {}).get('stored') is true }}"
+                      sequence:
+                        - variables:
+                            photo: true
+                            first: false
+                  default:
+                    - wait_for_trigger:
+                        - platform: event
+                          event_type: bticino_intercom_call
+                          event_data:
+                            type: snapshot
+                            session_id: "{{ session_id }}"
+                            stored: true
+                          id: photo
+                        - platform: event
+                          event_type: bticino_intercom_call
+                          event_data:
+                            type: end
+                            session_id: "{{ session_id }}"
+                          id: end
+                        # Off without an end: somebody is talking to the visitor
+                        - platform: template
+                          value_template: "{{ sensor and not is_state(sensor, 'on') }}"
+                          for: 2
+                          id: answered
+                        - platform: event
+                          event_type: bticino_intercom_accepted_call
+                          enabled: "{{ not sensor }}"
+                          id: answered
+                        - platform: event
+                          event_type: mobile_app_notification_action
+                          event_data:
+                            action: "{{ buttons[-1].action }}"
+                          id: tapped
+                        - platform: event
+                          event_type: mobile_app_notification_action
+                          event_data:
+                            action: "{{ buttons[-2].action if door else 'none' }}"
+                          id: tapped
+                      timeout: 120
+                    - variables:
+                        step: "{{ wait.trigger.id if wait.trigger else 'nothing' }}"
+                        reason: "{{ wait.trigger.event.data.reason if step == 'end' else '' }}"
+                        first: false
+                    - alias: "A call that the intercom ended is missed only if the cloud says so, a moment later"
+                      if: "{{ reason == 'terminate' }}"
+                      then:
+                        - wait_for_trigger:
+                            - platform: event
+                              event_type: bticino_intercom_missed_call
+                          timeout: 3
+                        - variables:
+                            reason: "{{ 'missed' if wait.trigger else 'terminate' }}"
+                    - variables:
+                        photo: "{{ photo or step == 'photo' }}"
+                        call: >-
+                          {% if step == 'photo' %}ringing
+                          {%- elif step == 'tapped' or reason == 'new_call' %}done
+                          {%- elif step == 'answered' or reason == 'rescind' %}answered
+                          {%- elif reason in ['missed', 'timeout'] %}missed
+                          {%- else %}over{% endif %}
+
+      # --- "Reject" was tapped ---
+      - conditions: "{{ tap[-1] == 'REJECT' }}"
+        sequence:
+          - repeat:
+              for_each: "{{ services }}"
+              sequence:
+                - action: "{{ repeat.item }}"
+                  continue_on_error: true
+                  data:
+                    message: clear_notification
+                    data:
+                      tag: "{{ tag }}"
+          - action: bticino_intercom.reject_call
+            data:
+              session_id: "{{ tap[1:-1] | join('_') }}"
+
+    # --- "Open" was tapped ---
+    default:
+      - alias: "Stop here if another phone has just opened it"
+        condition: template
+        value_template: >-
+          {% set pressed = as_timestamp(states(door) if door.startswith('button.') else state_attr(door, 'last_unlocked'), 0) %}
+          {{ tap[-1] == 'RETRY' or not (is_state(door, 'unlocked') or now().timestamp() - pressed < 15) }}
+      - variables:
+          opened: false
+          # An old notification must not open the door. Home Assistant skips an
+          # unavailable door without an error.
+          can_open: >-
+            {{ now().timestamp() - tap[1] | int < 300 and states[door] is not none
+               and not is_state(door, 'unavailable') }}
+      - alias: "Open the door"
+        if: "{{ can_open }}"
+        then:
+          - continue_on_error: true
+            sequence:
+              - action: "{{ 'button.press' if door.startswith('button.') else 'lock.unlock' }}"
+                target:
+                  entity_id: "{{ door }}"
+              - variables:
+                  opened: true
+      - alias: "The notification goes away, or says that the door is shut"
+        repeat:
+          for_each: "{{ services }}"
+          sequence:
+            - action: "{{ repeat.item }}"
+              continue_on_error: true
+              data:
+                title: "{{ title }}"
+                message: "{{ 'clear_notification' if opened else not_opened_text }}"
+                data: >-
+                  {{ {'tag': tag} if opened else dict(
+                       {'tag': tag, 'ttl': 0, 'priority': 'high', 'importance': 'high',
+                        'actions': [{'action': ours ~ entrance ~ '_' ~ (now().timestamp() | int) ~ '_RETRY',
+                                     'title': retry_label}]}, **loudness) }}
