@@ -30,7 +30,8 @@
           "light_as_lock": "Usar relé de iluminação como fechadura (configuração alternativa)",
           "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
           "history_retention_days": "Dias de conservação das chamadas",
-          "history_max_events": "Número máximo de chamadas guardadas"
+          "history_max_events": "Número máximo de chamadas guardadas",
+          "placeholder_color": "Cor da imagem para chamadas sem foto"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "Usar relé de iluminação como fechadura (configuração alternativa)",
           "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
           "history_retention_days": "Dias de conservação das chamadas",
-          "history_max_events": "Número máximo de chamadas guardadas"
+          "history_max_events": "Número máximo de chamadas guardadas",
+          "placeholder_color": "Cor da imagem para chamadas sem foto"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}: o videoporteiro não executou o comando. {error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "Automática (uma por entrada)",
+        "blue": "Azul",
+        "green": "Verde",
+        "orange": "Laranja",
+        "purple": "Roxo",
+        "red": "Vermelho",
+        "gray": "Cinzento"
+      }
     }
   }
 }

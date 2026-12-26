@@ -90,6 +90,19 @@ OPT_HISTORY_ENABLED = "history_enabled"
 OPT_HISTORY_RETENTION_DAYS = "history_retention_days"
 OPT_HISTORY_MAX_EVENTS = "history_max_events"
 
+# The picture for a call without a photo: a colour for all the entrances, or
+# one that each takes from its name. As hue and strength.
+OPT_PLACEHOLDER_COLOR = "placeholder_color"
+PLACEHOLDER_AUTOMATIC = "automatic"
+PLACEHOLDER_COLORS = {
+    "blue": (210, 1),
+    "green": (155, 1),
+    "orange": (32, 1),
+    "purple": (255, 1),
+    "red": (350, 1),
+    "gray": (0, 0),
+}
+
 # How long a call waits for the bridge's incoming_call push before it is taken
 # or rejected, and an answered one for the browser's media connection. Some
 # devices (#137) and clients never report one of them.

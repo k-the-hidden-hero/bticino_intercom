@@ -30,7 +30,8 @@
           "light_as_lock": "Gebruik verlichtingsrelais als slot (alternatieve configuratie)",
           "history_enabled": "Oproepgeschiedenis opslaan (momentopnamen en miniaturen op schijf)",
           "history_retention_days": "Aantal dagen dat oproepen worden bewaard",
-          "history_max_events": "Maximumaantal opgeslagen oproepen"
+          "history_max_events": "Maximumaantal opgeslagen oproepen",
+          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "Gebruik verlichtingsrelais als slot (alternatieve configuratie)",
           "history_enabled": "Oproepgeschiedenis opslaan (momentopnamen en miniaturen op schijf)",
           "history_retention_days": "Aantal dagen dat oproepen worden bewaard",
-          "history_max_events": "Maximumaantal opgeslagen oproepen"
+          "history_max_events": "Maximumaantal opgeslagen oproepen",
+          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}: de intercom heeft de opdracht niet uitgevoerd. {error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "Automatisch (één per ingang)",
+        "blue": "Blauw",
+        "green": "Groen",
+        "orange": "Oranje",
+        "purple": "Paars",
+        "red": "Rood",
+        "gray": "Grijs"
+      }
     }
   }
 }

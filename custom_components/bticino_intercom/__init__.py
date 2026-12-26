@@ -45,6 +45,8 @@ from .auth import async_with_reauth
 from .const import (
     DOMAIN,
     INCOMING_CALL_WAIT_SECONDS,
+    OPT_PLACEHOLDER_COLOR,
+    PLACEHOLDER_AUTOMATIC,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
     TOKEN_STORAGE_VERSION,
@@ -236,7 +238,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Prepare event history store (images + metadata on disk).
     history_enabled, retention_days, max_events = get_history_options(entry.options)
-    history_store = EventHistoryStore(hass, entry.entry_id)
+    placeholder_color = entry.options.get(OPT_PLACEHOLDER_COLOR, PLACEHOLDER_AUTOMATIC)
+    history_store = EventHistoryStore(hass, entry.entry_id, placeholder_color)
     await history_store.async_load()
 
     async def _apply_retention(_now: datetime | None = None) -> None:

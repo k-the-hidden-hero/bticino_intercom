@@ -30,7 +30,8 @@
           "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanya kurulum yöntemi)",
           "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
           "history_retention_days": "Çağrıların saklanacağı gün sayısı",
-          "history_max_events": "Saklanacak en fazla çağrı sayısı"
+          "history_max_events": "Saklanacak en fazla çağrı sayısı",
+          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi"
         }
       }
     },
@@ -54,7 +55,8 @@
           "light_as_lock": "Işık rölesini kapı kilidi olarak kullan (İspanya kurulum yöntemi)",
           "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
           "history_retention_days": "Çağrıların saklanacağı gün sayısı",
-          "history_max_events": "Saklanacak en fazla çağrı sayısı"
+          "history_max_events": "Saklanacak en fazla çağrı sayısı",
+          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi"
         }
       }
     }
@@ -82,6 +84,19 @@
     },
     "command_failed": {
       "message": "{name}: interkom komutu yerine getirmedi. {error}"
+    }
+  },
+  "selector": {
+    "placeholder_color": {
+      "options": {
+        "automatic": "Otomatik (her giriş için ayrı)",
+        "blue": "Mavi",
+        "green": "Yeşil",
+        "orange": "Turuncu",
+        "purple": "Mor",
+        "red": "Kırmızı",
+        "gray": "Gri"
+      }
     }
   }
 }

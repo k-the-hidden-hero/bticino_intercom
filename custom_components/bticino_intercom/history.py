@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,8 @@ from .const import (
     OPT_HISTORY_ENABLED,
     OPT_HISTORY_MAX_EVENTS,
     OPT_HISTORY_RETENTION_DAYS,
+    PLACEHOLDER_AUTOMATIC,
+    PLACEHOLDER_COLORS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,25 +63,73 @@ def _clamp(value: int, low: int, high: int) -> int:
 
 
 def is_photo(file: str | None) -> bool:
-    """Tell a downloaded picture from the SOUND ONLY placeholder, or from none."""
+    """Tell a downloaded picture from the placeholder, or from none."""
     return bool(file) and not file.endswith(PLACEHOLDER_SUFFIX)
 
 
-def draw_placeholder(name: str, text: str = "SOUND ONLY") -> bytes:
-    """Draw the SEELE-style picture of a unit without one."""
+def _fit_name(name: str, room: int) -> tuple[str, Any] | None:
+    """Return a unit's name as it fits in the room, and its font.
+
+    None when the font can't write it: it would come out as empty boxes.
+    """
+    from PIL import ImageFont
+
+    def font_at(size: int) -> Any:
+        try:
+            # Pillow's own font has no accented letters. This one is the
+            # interface's, and has the Cyrillic ones too.
+            import hass_frontend
+
+            path = Path(hass_frontend.where()) / "static" / "fonts" / "roboto" / "Roboto-Medium.woff2"
+            return ImageFont.truetype(str(path), size)
+        except (ImportError, OSError):
+            return ImageFont.load_default(size)
+
+    font = font_at(40)
+    missing = bytes(font.getmask("\uffff"))
+    if not name.strip() or any(bytes(font.getmask(letter)) == missing for letter in name if not letter.isspace()):
+        return None
+    for size in range(40, 20, -2):
+        font = font_at(size)
+        if font.getlength(name) <= room:
+            return name, font
+    while font.getlength(f"{name}...") > room:
+        name = name[:-1].rstrip()
+    return f"{name}...", font
+
+
+def draw_placeholder(name: str, color_name: str = PLACEHOLDER_AUTOMATIC) -> bytes:
+    """Draw somebody at the door, for a unit's call that has no photo.
+
+    Each unit has a colour of its own, so two entrances are easy to tell apart,
+    unless the user chose one for all.
+    """
     import io
 
     # Pillow is bundled with Home Assistant (used internally for image processing)
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
-    width, height = 640, 480
-    img = Image.new("RGB", (width, height), color=(0, 0, 0))
+    scale = 2  # Drawn larger, then reduced: that makes the edges smooth.
+    size = (640 * scale, 480 * scale)
+    hue, strength = PLACEHOLDER_COLORS.get(color_name, (zlib.crc32(name.encode()) % 360, 1))
+
+    def color(saturation: int, lightness: int) -> str:
+        return f"hsl({hue}, {saturation * strength}%, {lightness}%)"
+
+    def box(*corners: int) -> list[int]:
+        return [corner * scale for corner in corners]
+
+    top, bottom = Image.new("RGB", size, color(30, 38)), Image.new("RGB", size, color(25, 16))
+    img = Image.composite(bottom, top, Image.linear_gradient("L").resize(size))
     draw = ImageDraw.Draw(img)
-    font_name = ImageFont.load_default(size=42)
-    font_text = ImageFont.load_default(size=28)
-    draw.text((width / 2, height / 2 - 40), name.upper(), fill=(255, 255, 255), font=font_name, anchor="mm")
-    draw.text((width / 2, height / 2 + 20), text, fill=(180, 0, 0), font=font_text, anchor="mm")
-    draw.rectangle([15, 15, width - 15, height - 15], outline=(60, 60, 60), width=2)
+    draw.rounded_rectangle(box(192, 80, 448, 520), 12 * scale, fill=color(20, 24))  # The door
+    draw.ellipse(box(260, 164, 380, 284), fill=color(18, 52))
+    draw.rounded_rectangle(box(256, 300, 384, 600), 52 * scale, fill=color(18, 46))
+    img = img.resize((640, 480), Image.Resampling.LANCZOS)
+    if fitted := _fit_name(name, 580):
+        shade = Image.linear_gradient("L").resize((640, 170)).point(lambda level: level * 7 // 10)
+        img.paste((0, 0, 0), (0, 310), shade)
+        ImageDraw.Draw(img).text((320, 436), fitted[0], fill=(240, 240, 240), font=fitted[1], anchor="mm")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -87,8 +138,9 @@ def draw_placeholder(name: str, text: str = "SOUND ONLY") -> bytes:
 class EventHistoryStore:
     """Persist doorbell events with their associated images."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+    def __init__(self, hass: HomeAssistant, entry_id: str, placeholder_color: str = PLACEHOLDER_AUTOMATIC) -> None:
         """Initialize the store for a specific config entry."""
+        self._placeholder_color = placeholder_color
         self.hass = hass
         self.entry_id = entry_id
         self._store: Store[dict[str, Any]] = Store(
@@ -192,7 +244,7 @@ class EventHistoryStore:
 
         If an event with the same ``event_id`` already exists, it is updated
         in place (new URLs replace missing ones) rather than duplicated. A
-        photo that comes late takes the place of the SOUND ONLY placeholder.
+        photo that comes late takes the place of the placeholder.
         """
         # Before the lock, which another call's download can hold for a while:
         # until then the cameras would show the visitor before.
@@ -234,7 +286,7 @@ class EventHistoryStore:
                     if previous:
                         await self.hass.async_add_executor_job(self._unlink_many, [self._root / previous])
 
-            # Note: SOUND ONLY placeholder generation is deferred to
+            # Note: placeholder generation is deferred to
             # async_close_call. The RTC offer handler records the call before
             # the incoming_call push arrives with the real URLs; generating
             # the placeholder eagerly here would set snapshot_file and cause
@@ -275,7 +327,7 @@ class EventHistoryStore:
                 record["answered"] = event_type in (EVENT_TYPE_ACCEPTED_CALL, EVENT_TYPE_ANSWERED_ELSEWHERE)
 
             # Voice-only calls (or any call where the snapshot push never
-            # arrived) get a SOUND ONLY placeholder at close time. We defer
+            # arrived) get a placeholder at close time. We defer
             # this until close because the RTC offer creates the record
             # before the incoming_call push delivers the real URLs (#48).
             if not record.get("snapshot_file"):
@@ -408,7 +460,7 @@ class EventHistoryStore:
         target = self._root / rel
 
         def _generate_and_write() -> None:
-            picture = draw_placeholder(module_name)
+            picture = draw_placeholder(module_name, self._placeholder_color)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(picture)
 
@@ -417,7 +469,7 @@ class EventHistoryStore:
         except Exception:
             _LOGGER.warning("Failed to generate placeholder for event %s", event_id, exc_info=True)
             return None
-        _LOGGER.debug("Generated SOUND ONLY placeholder for event %s", event_id)
+        _LOGGER.debug("Generated placeholder for event %s", event_id)
         return rel
 
     async def _delete_event_files(self, event: dict[str, Any]) -> None:
