@@ -84,6 +84,8 @@ The intercom sends its video to one client at a time, and as soon as one takes i
 - A camera that is only opened to look, on a dashboard or in its own dialog, shows the photo and leaves the phones ringing. When the call has no photo, it shows a drawn visitor, with the entrance's name and a colour that each entrance keeps. The integration's options have one colour for all, if you prefer it.
 - When the call was answered on one screen, the other screens say so.
 
+![The drawn visitor of three entrances, for a call without a photo](https://raw.githubusercontent.com/k-the-hidden-hero/bticino_intercom/main/docs/images/visitor-at-the-door.png)
+
 ### Automation Blueprints
 
 Ready-to-use blueprints for common intercom automations. Click a button to import directly into your Home Assistant:
