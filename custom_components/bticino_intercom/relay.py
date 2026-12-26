@@ -1,8 +1,7 @@
 """Home Assistant media fan-out for BTicino live views.
 
-Bridges one ``DeviceLiveSession`` per external unit to any number of normalised
-WebRTC viewers and a loopback-only RTSP server (``127.0.0.1``, free port,
-random path) for HLS, Cast, HomeKit Bridge and ``camera.record``.
+Shares one ``DeviceLiveSession`` per external unit across normalised WebRTC
+viewers and a loopback-only RTSP server (``127.0.0.1``, ``/live?auth=<token>``).
 """
 
 from __future__ import annotations
@@ -17,19 +16,15 @@ from contextlib import suppress
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from homeassistant.components.camera.webrtc import (
-    WebRTCAnswer,
-    WebRTCCandidate,
-    WebRTCError,
-    WebRTCSendMessage,
-)
+from homeassistant.components.camera.webrtc import WebRTCAnswer, WebRTCCandidate, WebRTCError, WebRTCSendMessage
 from homeassistant.core import HomeAssistant
-from pybticino import SignalingClient
+from pybticino import PyBticinoException, SignalingClient
 from webrtc_models import RTCIceCandidateInit
 
 from .coordinator import BticinoIntercomCoordinator
 from .device_stream import (
     DeviceLiveSession,
+    add_ice_candidate,
     build_ice_servers,
     close_peer_connection,
     parse_h264_rtp,
@@ -37,11 +32,12 @@ from .device_stream import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Clamps HA Stream idle timeout strictly below 30 s (HA 2026.10 defaults to 300 s).
 STREAM_IDLE_TIMEOUT_SECONDS = 25
-# Drop a slow local RTSP consumer once its queued TCP write buffer exceeds 512 KiB.
 RTSP_MAX_WRITE_BUFFER_BYTES = 512 * 1024
+_CALL_ERRORS = {
+    "ringing": "Somebody is at the door: answer to see the video",
+    "busy": "The call was answered on another screen",
+}
 
 
 def _offer_wants_talk(sdp: str) -> bool:
@@ -69,13 +65,11 @@ def _extract_pt(sdp: str, kind: str, codec_name: str) -> int | None:
 
 
 class UnitRelay:
-    """One live-view ``DeviceLiveSession`` shared across all viewers of one unit."""
+    """One live-view ``DeviceLiveSession`` shared across all sinks of one unit."""
 
     def __init__(self, hub: RelayHub, module_id: str, device_id: str) -> None:
-        self.hub = hub
-        self.module_id = module_id
+        self.hub, self.module_id = hub, module_id
         self._sinks: list[Any] = []
-        self._pending_sinks = 0
         self.start_task: asyncio.Task[None] | None = None
         self.session = DeviceLiveSession(
             signaling=hub.signaling,
@@ -88,36 +82,22 @@ class UnitRelay:
             on_no_video=lambda: self._broadcast("on_no_video"),
         )
 
-    @property
-    def in_use(self) -> bool:
-        return bool(self._sinks) or self._pending_sinks > 0
-
-    def reserve(self) -> None:
-        self._pending_sinks += 1
-
-    def unreserve(self) -> bool:
-        if self._pending_sinks > 0:
-            self._pending_sinks -= 1
-        return self.in_use
-
     def add_sink(self, sink: Any) -> None:
-        if self._pending_sinks > 0:
-            self._pending_sinks -= 1
+        sink.relay = self
         if sink not in self._sinks:
             self._sinks.append(sink)
-            self.session.request_keyframe()
 
     def remove_sink(self, sink: Any) -> bool:
         if sink in self._sinks:
             self._sinks.remove(sink)
-        return self.in_use
+        if getattr(sink, "can_talk", False) and self.session._active_talker is sink:
+            self.session.set_talker(next((s for s in reversed(self._sinks) if getattr(s, "can_talk", False)), None))
+        return bool(self._sinks)
 
     def _broadcast(self, method: str, *args: Any) -> None:
         for sink in list(self._sinks):
-            try:
+            with suppress(Exception):
                 getattr(sink, method)(*args)
-            except Exception as err:  # pylint: disable=broad-except
-                _LOGGER.debug("Relay sink %s failed: %s", method, err)
 
     def _on_device_closed(self, reason: str) -> None:
         self.hub.on_unit_relay_closed(self)
@@ -134,33 +114,32 @@ class UnitRelay:
 
 
 class WebRTCViewer:
-    """Normalised WebRTC downstream peer for one browser session."""
+    """Normalised WebRTC downstream sink for one browser session."""
 
     def __init__(
         self,
-        relay: UnitRelay,
         session_id: str,
         send_message: WebRTCSendMessage,
         ice_servers: list[dict[str, Any]] | None = None,
         on_failed: Callable[[], None] | None = None,
     ) -> None:
-        self.relay = relay
         self.session_id = session_id
-        self._send_message = send_message
-        self._ice_servers = ice_servers
-        self._on_failed = on_failed
+        self.relay: UnitRelay | None = None
+        self.can_talk = self.closed = self._connected = self._answered = False
+        self._send_message, self._ice_servers, self._on_failed = send_message, ice_servers, on_failed
         self._pc: Any = None
         self._senders: dict[str, Any] = {}
         self._pts = {"video": 96, "audio": 111}
-        self._connected = False
-        self._closed = False
         self._ext_map: Any = None
+        self._send_queue: asyncio.Queue[tuple[Any, bytes]] = asyncio.Queue(maxsize=128)
+        self._send_task: asyncio.Task[None] | None = None
 
     async def accept_offer(self, offer_sdp: str) -> tuple[str, list[str]]:
-        """Negotiate the browser's own PTs and attach to the shared UnitRelay."""
+        """Negotiate the browser's native PTs and start the FIFO RTP sender task."""
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
         from aiortc.rtp import HeaderExtensionsMap, RtcpPacket, RtcpPsfbPacket
 
+        assert self.relay is not None
         self._ext_map = HeaderExtensionsMap()
         pc = self._pc = RTCPeerConnection(RTCConfiguration(iceServers=build_ice_servers(self._ice_servers)))
 
@@ -168,64 +147,72 @@ class WebRTCViewer:
         def _on_state() -> None:
             if pc.connectionState == "connected":
                 self._connected = True
-                self.relay.session.request_keyframe()
-            elif pc.connectionState == "failed":
+                if self.relay is not None:
+                    self.relay.session.request_keyframe()
+            elif pc.connectionState in ("failed", "closed"):
                 self._connected = False
-                if not self._closed and self._on_failed is not None:
+                if pc.connectionState == "failed" and not self.closed and self._on_failed is not None:
                     self._on_failed()
-            elif pc.connectionState == "closed":
-                self._connected = False
 
         await pc.setRemoteDescription(RTCSessionDescription(offer_sdp, "offer"))
-        wants_talk = _offer_wants_talk(offer_sdp)
+        self.can_talk = _offer_wants_talk(offer_sdp)
         for tr in pc.getTransceivers():
             self._senders[tr.kind] = tr.sender
             if tr.kind == "video":
                 tr.direction = "sendonly"
             elif tr.kind == "audio":
-                tr.direction = "sendrecv" if wants_talk else "sendonly"
-                if wants_talk:
+                tr.direction = "sendrecv" if self.can_talk else "sendonly"
+                if self.can_talk:
 
                     async def _on_browser_audio(packet: Any, arrival_time_ms: int) -> None:
-                        if not self._closed:
-                            self.relay.session.push_talk_opus(packet.payload)
+                        self._handle_browser_audio(packet)
 
                     tr.receiver._handle_rtp_packet = _on_browser_audio
 
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
+        await pc.setLocalDescription(await pc.createAnswer())
         final_sdp, cands = strip_candidates(pc.localDescription.sdp)
         self._pts["video"] = _extract_pt(final_sdp, "video", "H264") or _extract_pt(offer_sdp, "video", "H264") or 96
         self._pts["audio"] = _extract_pt(final_sdp, "audio", "opus") or _extract_pt(offer_sdp, "audio", "opus") or 111
+        if self.can_talk:
+            self.relay.session.set_talker(self)
 
         if (vs := self._senders.get("video")) and vs.transport:
             dtls, orig_rtcp = vs.transport, vs.transport._handle_rtcp_data
 
             async def _intercept_rtcp(data: bytes) -> None:
                 with suppress(ValueError):
-                    if any(isinstance(p, RtcpPsfbPacket) and p.fmt in (1, 4) for p in RtcpPacket.parse(data)):
+                    if self.relay is not None and any(
+                        isinstance(p, RtcpPsfbPacket) and p.fmt in (1, 4) for p in RtcpPacket.parse(data)
+                    ):
                         self.relay.session.request_keyframe()
                 await orig_rtcp(data)
 
             dtls._handle_rtcp_data = _intercept_rtcp
 
-        self.relay.add_sink(self)
+        self._send_task = asyncio.get_running_loop().create_task(self._run_sender())
         return final_sdp, cands
 
-    async def add_candidate(self, candidate: RTCIceCandidateInit) -> None:
-        from aiortc.sdp import candidate_from_sdp
+    def _handle_browser_audio(self, packet: Any) -> None:
+        if not self.closed and self.relay is not None and packet.payload_type == self._pts["audio"]:
+            self.relay.session.push_talk_opus(self, packet.payload)
 
-        if self._closed or self._pc is None or not candidate.candidate:
-            return
-        with suppress(Exception):
-            parsed = candidate_from_sdp(candidate.candidate.removeprefix("candidate:"))
-            parsed.sdpMLineIndex = candidate.sdp_m_line_index or 0
-            await self._pc.addIceCandidate(parsed)
+    async def _run_sender(self) -> None:
+        try:
+            while not self.closed:
+                transport, raw = await self._send_queue.get()
+                with suppress(ConnectionError, OSError, RuntimeError):
+                    await transport._send_rtp(raw)
+        except asyncio.CancelledError:
+            pass
+
+    async def add_candidate(self, candidate: RTCIceCandidateInit) -> None:
+        if not self.closed and self._pc is not None:
+            await add_ice_candidate(self._pc, candidate.candidate, candidate.sdp_m_line_index)
 
     def _forward(self, kind: str, packet: Any) -> None:
         from aiortc.rtp import RtpPacket
 
-        if self._closed or not self._connected or (sender := self._senders.get(kind)) is None:
+        if self.closed or not self._connected or (sender := self._senders.get(kind)) is None:
             return
         other = self._senders.get("audio" if kind == "video" else "video")
         transport = sender.transport or (other.transport if other else None)
@@ -239,12 +226,11 @@ class WebRTCViewer:
             ssrc=sender._ssrc,
             payload=packet.payload,
         ).serialize(self._ext_map)
-
-        async def _send() -> None:
-            with suppress(ConnectionError, OSError, RuntimeError):
-                await transport._send_rtp(raw)
-
-        asyncio.get_running_loop().create_task(_send())
+        if self._send_queue.full():
+            with suppress(asyncio.QueueEmpty):
+                self._send_queue.get_nowait()
+        with suppress(asyncio.QueueFull):
+            self._send_queue.put_nowait((transport, raw))
 
     def on_video_rtp(self, packet: Any) -> None:
         self._forward("video", packet)
@@ -253,65 +239,64 @@ class WebRTCViewer:
         self._forward("audio", packet)
 
     def on_no_video(self) -> None:
-        if not self._closed:
-            self._send_message(WebRTCError(code="no_video", message="No video arrived from the intercom within 10s"))
+        self.send_error("no_video", "No video arrived from the intercom within 10s")
 
     def send_error(self, code: str, message: str) -> None:
-        if not self._closed:
+        if not self.closed:
             self._send_message(WebRTCError(code=code, message=message))
 
     def on_upstream_closed(self, reason: str) -> None:
-        if not self._closed and reason != "no_video_timeout":
-            self._send_message(WebRTCError(code="stream_ended", message="Live stream ended"))
+        if self._answered and reason != "no_video_timeout":
+            self.send_error("stream_ended", "Live stream ended")
 
     async def close(self) -> None:
-        if self._closed:
+        if self.closed:
             return
-        self._closed = True
+        self.closed = True
         self._connected = False
+        if self._send_task is not None:
+            task, self._send_task = self._send_task, None
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         if self._pc is not None:
             pc, self._pc = self._pc, None
             await close_peer_connection(pc)
 
 
 class _RTSPSink:
-    """TCP-interleaved RTSP consumer attached to a ``UnitRelay``."""
+    """TCP-interleaved RTSP sink attached to a ``UnitRelay``."""
 
-    def __init__(self, relay: UnitRelay, writer: asyncio.StreamWriter) -> None:
-        self.relay = relay
+    def __init__(self, writer: asyncio.StreamWriter) -> None:
+        self.relay: UnitRelay | None = None
         self.writer = writer
         self.channels: dict[str, int | None] = {"video": None, "audio": None}
-        self.playing = False
-        self.closed = False
-        self._seen_kf = False
+        self.playing = self.closed = self._seen_kf = False
 
     def _write(self, kind: str, pt: int, ssrc: int, packet: Any) -> None:
         if not self.playing or self.closed or self.writer.is_closing() or (ch := self.channels[kind]) is None:
             return
-        if (
-            self.writer.transport is not None
-            and self.writer.transport.get_write_buffer_size() > RTSP_MAX_WRITE_BUFFER_BYTES
-        ):
+        if self.writer.transport and self.writer.transport.get_write_buffer_size() > RTSP_MAX_WRITE_BUFFER_BYTES:
             self.closed = True
             self.writer.close()
             return
-        raw = (
-            struct.pack(
-                "!BBHII",
-                0x80,
-                ((0x80 if packet.marker else 0) | (pt & 0x7F)),
-                packet.sequence_number & 0xFFFF,
-                packet.timestamp & 0xFFFFFFFF,
-                ssrc,
-            )
-            + packet.payload
+        hdr = struct.pack(
+            "!BBHII",
+            0x80,
+            ((0x80 if packet.marker else 0) | (pt & 0x7F)),
+            packet.sequence_number & 0xFFFF,
+            packet.timestamp & 0xFFFFFFFF,
+            ssrc,
         )
+        raw = hdr + packet.payload
         try:
             self.writer.write(struct.pack("!BBH", 0x24, ch, len(raw)) + raw)
         except (OSError, RuntimeError):
             self.closed = True
 
     def on_video_rtp(self, packet: Any) -> None:
+        if not self.playing or self.closed:
+            return
         if not self._seen_kf:
             if not parse_h264_rtp(packet.payload)[0]:
                 return
@@ -331,12 +316,10 @@ class _RTSPSink:
 
 
 class LocalRTSPServer:
-    """Loopback-only TCP-interleaved RTSP server with random path tokens."""
+    """Loopback-only TCP-interleaved RTSP server with ``?auth=`` tokens."""
 
     def __init__(self, hub: RelayHub) -> None:
-        self._hub = hub
-        self._server: asyncio.Server | None = None
-        self._port = 0
+        self._hub, self._server, self._port = hub, None, 0
         self._token_to_module: dict[str, str] = {}
         self._module_to_token: dict[str, str] = {}
         self._clients: set[asyncio.Task[None]] = set()
@@ -347,13 +330,11 @@ class LocalRTSPServer:
             self._port = self._server.sockets[0].getsockname()[1]
 
     def url_for(self, module_id: str) -> str | None:
-        """Return the loopback RTSP URL for ``module_id`` (never log this)."""
         if self._port == 0:
             return None
         if (token := self._module_to_token.get(module_id)) is None:
             token = secrets.token_urlsafe(24)
-            self._module_to_token[module_id] = token
-            self._token_to_module[token] = module_id
+            self._module_to_token[module_id], self._token_to_module[token] = token, module_id
         return f"rtsp://127.0.0.1:{self._port}/live?auth={token}"
 
     def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -362,8 +343,7 @@ class LocalRTSPServer:
         task.add_done_callback(self._clients.discard)
 
     async def stop(self) -> None:
-        server, self._server = self._server, None
-        self._port = 0
+        server, self._server, self._port = self._server, None, 0
         if server is not None:
             server.close()
         for task in list(self._clients):
@@ -389,7 +369,7 @@ class LocalRTSPServer:
         writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        session_id, relay, sink = secrets.token_hex(8), None, None
+        sid, sink = secrets.token_hex(8), None
         try:
             while first := await reader.read(1):
                 if first == b"$":
@@ -399,8 +379,7 @@ class LocalRTSPServer:
                 parts = (first + await reader.readline()).decode("latin1").strip().split()
                 if len(parts) < 3:
                     break
-                method, req_url = parts[0], parts[1]
-                headers: dict[str, str] = {}
+                method, req_url, headers = parts[0], parts[1], {}
                 while hline := (await reader.readline()).decode("latin1").strip():
                     if ":" in hline:
                         k, v = hline.split(":", 1)
@@ -419,43 +398,46 @@ class LocalRTSPServer:
                     if parsed.path.rstrip("/") != "/live" or (module_id := self._token_to_module.get(auth)) is None:
                         self._resp(writer, 404, "Not Found", cseq)
                         break
+                    old_sink, new_sink = sink, _RTSPSink(writer)
                     try:
-                        relay = await self._hub.acquire_unit_relay(module_id)
+                        relay = await self._hub.acquire(module_id, new_sink)
                     except PermissionError:
                         self._resp(writer, 486, "Busy Here", cseq)
                         break
-                    except Exception:
+                    except Exception:  # pylint: disable=broad-except
                         self._resp(writer, 503, "Service Unavailable", cseq)
                         break
-                    sink = _RTSPSink(relay, writer)
-                    relay.add_sink(sink)
+                    sink = new_sink
+                    if old_sink is not None:
+                        await self._hub.release(old_sink)
                     for _ in range(15):
-                        if relay.session.sprop_parameter_sets or relay.session.is_closed:
+                        if relay.session.sprop_parameter_sets or relay.session.is_closed or writer.is_closing():
                             break
                         await asyncio.sleep(0.1)
-                    fmtp = "packetization-mode=1;profile-level-id=42e01f"
-                    if sprop := relay.session.sprop_parameter_sets:
-                        fmtp += f";sprop-parameter-sets={sprop}"
+                    fmtp = "packetization-mode=1;profile-level-id=42e01f" + (
+                        f";sprop-parameter-sets={sprop}" if (sprop := relay.session.sprop_parameter_sets) else ""
+                    )
                     sdp = (
                         f"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=BTicino\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
                         f"m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 {fmtp}\r\na=control:track0\r\n"
                         f"m=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\na=control:track1\r\n"
                     ).encode()
-                    base_url = f"rtsp://127.0.0.1:{self._port}/live/"
                     self._resp(
                         writer,
                         200,
                         "OK",
                         cseq,
-                        {"Content-Type": "application/sdp", "Content-Base": base_url},
+                        {"Content-Type": "application/sdp", "Content-Base": f"rtsp://127.0.0.1:{self._port}/live/"},
                         sdp,
                     )
                 elif method == "SETUP":
                     if sink is None:
                         self._resp(writer, 454, "Session Not Found", cseq)
                         break
-                    m = re.search(r"interleaved=(\d+)-(\d+)", headers.get("transport", ""))
-                    ch0, ch1 = (int(m.group(1)), int(m.group(2))) if m else (0, 1)
+                    if (m := re.search(r"interleaved=(\d+)-(\d+)", headers.get("transport", ""))) is None:
+                        self._resp(writer, 461, "Unsupported Transport", cseq)
+                        continue
+                    ch0, ch1 = int(m.group(1)), int(m.group(2))
                     if req_url.endswith("track0"):
                         sink.channels["video"] = ch0
                     elif req_url.endswith("track1"):
@@ -465,20 +447,19 @@ class LocalRTSPServer:
                         200,
                         "OK",
                         cseq,
-                        {"Session": session_id, "Transport": f"RTP/AVP/TCP;unicast;interleaved={ch0}-{ch1}"},
+                        {"Session": sid, "Transport": f"RTP/AVP/TCP;unicast;interleaved={ch0}-{ch1}"},
                     )
                 elif method == "PLAY":
-                    if sink is None or relay is None:
+                    if sink is None or sink.relay is None:
                         self._resp(writer, 454, "Session Not Found", cseq)
                         break
-                    sink.playing = True
-                    relay.session.request_keyframe()
-                    self._resp(writer, 200, "OK", cseq, {"Session": session_id, "Range": "npt=0.000-"})
-                elif method == "GET_PARAMETER":
-                    self._resp(writer, 200, "OK", cseq, {"Session": session_id})
-                elif method == "TEARDOWN":
-                    self._resp(writer, 200, "OK", cseq, {"Session": session_id})
-                    break
+                    sink._seen_kf, sink.playing = False, True
+                    sink.relay.session.request_keyframe()
+                    self._resp(writer, 200, "OK", cseq, {"Session": sid, "Range": "npt=0.000-"})
+                elif method in ("GET_PARAMETER", "TEARDOWN"):
+                    self._resp(writer, 200, "OK", cseq, {"Session": sid})
+                    if method == "TEARDOWN":
+                        break
                 else:
                     self._resp(writer, 501, "Not Implemented", cseq)
                 await writer.drain()
@@ -489,8 +470,8 @@ class LocalRTSPServer:
                 sink.closed = True
             if not writer.is_closing():
                 writer.close()
-            if relay is not None and sink is not None:
-                await self._hub.release_sink(relay.module_id, sink)
+            if sink is not None:
+                await self._hub.release(sink)
 
 
 class RelayHub:
@@ -499,14 +480,10 @@ class RelayHub:
     def __init__(
         self, hass: HomeAssistant, coordinator: BticinoIntercomCoordinator, signaling: SignalingClient
     ) -> None:
-        self.hass = hass
-        self.coordinator = coordinator
-        self.signaling = signaling
+        self.hass, self.coordinator, self.signaling = hass, coordinator, signaling
         self._relays: dict[str, UnitRelay] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._viewers: dict[str, WebRTCViewer] = {}
-        self._pending_viewers: set[str] = set()
-        self._cancelled_viewers: set[str] = set()
         self._rtsp = LocalRTSPServer(self)
         self._stop_streams: dict[str, Callable[[], Any]] = {}
 
@@ -520,162 +497,137 @@ class RelayHub:
         return self._rtsp.url_for(module_id)
 
     def has_viewer(self, session_id: str) -> bool:
-        return session_id in self._viewers or session_id in self._pending_viewers
+        return session_id in self._viewers
 
     def _lock(self, module_id: str) -> asyncio.Lock:
         return self._locks.setdefault(module_id, asyncio.Lock())
 
+    def _call_check(self, module_id: str, attr: str) -> bool:
+        fn, dev = getattr(self.coordinator, attr), self.coordinator.main_device_id
+        return bool(fn(module_id) or (dev and fn(dev)))
+
     def is_untaken_ring(self, module_id: str) -> bool:
-        device_id = self.coordinator.main_device_id
-        return bool(
-            self.coordinator.untaken_call(module_id) or (device_id and self.coordinator.untaken_call(device_id))
-        )
+        return self._call_check(module_id, "untaken_call")
 
     def is_answered_call_open(self, module_id: str) -> bool:
-        device_id = self.coordinator.main_device_id
-        return bool(
-            self.coordinator.has_taken_call(module_id) or (device_id and self.coordinator.has_taken_call(device_id))
-        )
+        return self._call_check(module_id, "has_taken_call")
 
     def on_unit_relay_closed(self, unit_relay: UnitRelay) -> None:
         if self._relays.get(unit_relay.module_id) is unit_relay:
             self._relays.pop(unit_relay.module_id, None)
         self.coordinator.async_set_live_view(unit_relay.module_id, False)
 
-    async def acquire_unit_relay(self, module_id: str) -> UnitRelay:
-        """Acquire or start the unit's relay and reserve one sink slot atomically."""
+    async def acquire(self, module_id: str, sink: Any) -> UnitRelay:
+        """Attach ``sink`` to ``module_id``'s relay before awaiting start."""
         async with self._lock(module_id):
             if self.is_untaken_ring(module_id):
                 raise PermissionError("ringing")
             if self.is_answered_call_open(module_id):
                 raise PermissionError("busy")
             relay = self._relays.get(module_id)
-            if relay is not None and not relay.session.is_closed:
-                relay.reserve()
-                start_task = relay.start_task
-            else:
+            if relay is None or relay.session.is_closed:
                 if not (device_id := self.coordinator.main_device_id):
                     raise RuntimeError("No bridge device found")
                 relay = self._relays[module_id] = UnitRelay(self, module_id, device_id)
-                relay.reserve()
-                start_task = relay.start_task = asyncio.get_running_loop().create_task(relay.start())
+                relay.start_task = asyncio.get_running_loop().create_task(relay.start())
+            relay.add_sink(sink)
+            start_task = relay.start_task
 
         if start_task is not None and not start_task.done():
             try:
                 await asyncio.shield(start_task)
             except asyncio.CancelledError as err:
-                await self.release_reservation(module_id, relay, "start_cancelled")
-                if start_task.cancelled():
+                preempted = start_task.cancelled()
+                await self.release(sink, "start_cancelled")
+                if preempted:
                     raise RuntimeError("Live stream was replaced while starting") from err
                 raise
-            except Exception:
-                await self.release_reservation(module_id, relay, "start_error")
+            except BaseException:
+                await self.release(sink, "start_error")
                 raise
         if relay.session.is_closed:
-            await self.release_reservation(module_id, relay, "start_error")
-            raise RuntimeError("Live stream aborted before start completed")
+            await self.release(sink, "start_error")
+            raise RuntimeError("Live stream closed before start completed")
         return relay
 
-    async def release_reservation(self, module_id: str, relay: UnitRelay, reason: str = "last_viewer_left") -> None:
-        """Release a sink reservation acquired by ``acquire_unit_relay``."""
-        async with self._lock(module_id):
-            if self._relays.get(module_id) is not relay:
+    async def release(self, sink: Any, reason: str = "last_viewer_left") -> None:
+        """Remove ``sink`` from its relay; stop the device session when the last sink leaves."""
+        if (relay := getattr(sink, "relay", None)) is None:
+            return
+        async with self._lock(relay.module_id):
+            if self._relays.get(relay.module_id) is not relay or relay.remove_sink(sink):
                 return
-            if not relay.unreserve():
-                self._relays.pop(module_id, None)
-                if relay.start_task is not None and not relay.start_task.done():
-                    relay.start_task.cancel()
-                await relay.stop(reason)
-
-    async def release_sink(self, module_id: str, sink: Any, reason: str = "last_viewer_left") -> None:
-        async with self._lock(module_id):
-            relay = self._relays.get(module_id)
-            if relay is None or relay is not sink.relay:
-                return
-            if not relay.remove_sink(sink):
-                self._relays.pop(module_id, None)
-                await relay.stop(reason)
+            self._relays.pop(relay.module_id, None)
+            start_task = relay.start_task
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await start_task
+        await relay.stop(reason)
 
     async def async_handle_webrtc_offer(
         self, module_id: str, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
     ) -> None:
-        if self.is_untaken_ring(module_id):
-            send_message(WebRTCError(code="ringing", message="Somebody is at the door: answer to see the video"))
-            return
-        if self.is_answered_call_open(module_id):
-            send_message(WebRTCError(code="busy", message="The call was answered on another screen"))
-            return
-        self._pending_viewers.add(session_id)
-        relay: UnitRelay | None = None
-        viewer: WebRTCViewer | None = None
-        attached = False
+        for code, blocked in (
+            ("ringing", self.is_untaken_ring(module_id)),
+            ("busy", self.is_answered_call_open(module_id)),
+        ):
+            if blocked:
+                send_message(WebRTCError(code=code, message=_CALL_ERRORS[code]))
+                return
+        viewer = self._viewers[session_id] = WebRTCViewer(
+            session_id,
+            send_message,
+            self.coordinator.turn_servers,
+            on_failed=lambda sid=session_id: asyncio.get_running_loop().create_task(
+                self.async_close_webrtc_session(sid)
+            ),
+        )
         try:
-            relay = await self.acquire_unit_relay(module_id)
-            if session_id in self._cancelled_viewers:
-                await self.release_reservation(module_id, relay, "last_viewer_left")
+            await self.acquire(module_id, viewer)
+            if viewer.closed:
+                await self.release(viewer)
                 return
-            viewer = WebRTCViewer(
-                relay,
-                session_id,
-                send_message,
-                self.coordinator.turn_servers,
-                on_failed=lambda sid=session_id: asyncio.get_running_loop().create_task(
-                    self.async_close_webrtc_session(sid)
-                ),
-            )
-            self._viewers[session_id] = viewer
             ans_sdp, cands = await viewer.accept_offer(offer_sdp)
-            attached = True
-            if session_id in self._cancelled_viewers:
-                await self.async_close_webrtc_session(session_id)
+            if viewer.closed:
+                await self.release(viewer)
                 return
+            viewer._answered = True
             send_message(WebRTCAnswer(answer=ans_sdp))
             for cand in cands:
                 send_message(WebRTCCandidate(RTCIceCandidateInit(candidate=cand, sdp_m_line_index=0)))
-        except PermissionError as err:
-            code = "busy" if str(err) == "busy" else "ringing"
-            msg = (
-                "The call was answered on another screen"
-                if code == "busy"
-                else "Somebody is at the door: answer to see the video"
-            )
-            send_message(WebRTCError(code=code, message=msg))
-        except Exception as err:
+        except Exception as err:  # pylint: disable=broad-except
+            was_closed = viewer.closed
             self._viewers.pop(session_id, None)
-            if viewer is not None:
-                await viewer.close()
-            if relay is not None:
-                if attached and viewer is not None:
-                    await self.release_sink(module_id, viewer, "viewer_offer_error")
-                else:
-                    await self.release_reservation(module_id, relay, "viewer_offer_error")
-            if session_id not in self._cancelled_viewers:
+            await viewer.close()
+            await self.release(viewer, "viewer_offer_error")
+            if was_closed:
+                return
+            if isinstance(err, PermissionError):
+                code = "busy" if str(err) == "busy" else "ringing"
+                send_message(WebRTCError(code=code, message=_CALL_ERRORS[code]))
+            elif isinstance(err, PyBticinoException):
                 _LOGGER.warning("Relay WebRTC offer failed: %s", err)
                 send_message(WebRTCError(code="offer_failed", message=str(err)))
-        finally:
-            self._pending_viewers.discard(session_id)
-            self._cancelled_viewers.discard(session_id)
+            else:
+                _LOGGER.warning("Relay WebRTC offer failed (%s)", type(err).__name__)
+                _LOGGER.debug("Relay WebRTC offer failure details", exc_info=True)
+                send_message(WebRTCError(code="offer_failed", message="Could not start live video"))
 
     async def async_on_webrtc_candidate(self, session_id: str, candidate: RTCIceCandidateInit) -> None:
         if viewer := self._viewers.get(session_id):
             await viewer.add_candidate(candidate)
 
     async def async_close_webrtc_session(self, session_id: str) -> None:
-        if session_id in self._pending_viewers:
-            self._cancelled_viewers.add(session_id)
         if (viewer := self._viewers.pop(session_id, None)) is None:
             return
         await viewer.close()
-        await self.release_sink(viewer.relay.module_id, viewer, "last_viewer_left")
+        await self.release(viewer, "last_viewer_left")
 
     async def async_release_device(self, module_id: str, reason: str = "ring_preempt") -> None:
-        """Stop HA Stream and release (or abort starting) device session on ``module_id`` immediately."""
-        if stopper := self._stop_streams.get(module_id):
-            with suppress(Exception):
-                if asyncio.iscoroutine(res := stopper()):
-                    await res
+        """Stop the device relay FIRST (waking RTSP sockets), then stop HA Stream in background."""
         for sid, viewer in list(self._viewers.items()):
-            if viewer.relay.module_id == module_id:
+            if viewer.relay is not None and viewer.relay.module_id == module_id:
                 self._viewers.pop(sid, None)
                 if reason == "ring_preempt":
                     viewer.send_error("replaced", "The video was opened on another screen")
@@ -688,10 +640,18 @@ class RelayHub:
                 with suppress(asyncio.CancelledError, Exception):
                     await relay.start_task
             await relay.stop(reason)
+        if stopper := self._stop_streams.get(module_id):
+
+            async def _stop_bg() -> None:
+                with suppress(Exception):
+                    if asyncio.iscoroutine(res := stopper()):
+                        await res
+
+            self.hass.async_create_task(_stop_bg())
 
     async def async_shutdown(self, reason: str = "unload") -> None:
         """Close all viewers, terminate all device sessions, and stop the RTSP server."""
-        for module_id in list(self._relays) + list(self._stop_streams):
+        for module_id in set(self._relays) | set(self._stop_streams):
             await self.async_release_device(module_id, reason)
         for sid in list(self._viewers):
             if viewer := self._viewers.pop(sid, None):

@@ -93,10 +93,10 @@ async def _async_setup_relay_hub(
     try:
         from homeassistant.requirements import async_process_requirements
 
-        from .device_stream import AIORTC_REQUIREMENT, assert_aiortc_hooks
+        from .device_stream import AIORTC_REQUIREMENT, assert_aiortc_version
 
         await async_process_requirements(hass, DOMAIN, [AIORTC_REQUIREMENT], is_built_in=False)
-        await hass.async_add_executor_job(assert_aiortc_hooks)
+        await hass.async_add_executor_job(assert_aiortc_version)
         from .relay import RelayHub
 
         hub = RelayHub(hass, coordinator, signaling_client)
@@ -284,8 +284,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if history_enabled:
         coordinator.history = history_store
 
-    relay_hub = await _async_setup_relay_hub(hass, entry, coordinator, signaling_client)
-
     # Store everything in hass.data
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         COORDINATOR_KEY: coordinator,
@@ -293,7 +291,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         SIGNALING_CLIENT_KEY: signaling_client,
         ACCOUNT_KEY: account,
         HISTORY_KEY: coordinator.history,
-        RELAY_HUB_KEY: relay_hub,
+        RELAY_HUB_KEY: None,
     }
 
     # Register the HTTP view once per HA instance.
@@ -304,11 +302,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Serve the call log as data, for cards that want to show it.
     async_register_websocket_api(hass)
 
-    # Fetch initial data using the coordinator's standard method
+    # Fetch initial data before binding any local RTSP socket so ConfigEntryNotReady
+    # retries never leak sockets.
     await coordinator.async_config_entry_first_refresh()
 
-    # Forward the setup to platforms
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    relay_hub = await _async_setup_relay_hub(hass, entry, coordinator, signaling_client)
+    hass.data[DOMAIN][entry.entry_id][RELAY_HUB_KEY] = relay_hub
+
+    # Forward the setup to platforms; close the relay hub if platform setup fails.
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        if relay_hub is not None:
+            hass.data[DOMAIN][entry.entry_id][RELAY_HUB_KEY] = None
+            await relay_hub.async_shutdown("setup_failed")
+        raise
 
     # Add the update listener
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))

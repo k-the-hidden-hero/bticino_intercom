@@ -26,7 +26,7 @@ from custom_components.bticino_intercom.device_stream import (
     AIORTC_VERSION,
     DeviceLiveSession,
     SessionMetrics,
-    assert_aiortc_hooks,
+    assert_aiortc_version,
     close_peer_connection,
 )
 from custom_components.bticino_intercom.diagnostics import async_get_config_entry_diagnostics
@@ -322,7 +322,6 @@ async def test_ha_stream_provider_idle_timeout_clamped_below_30s(
         stream = await cam.async_create_stream()
 
     assert stream is fake_stream
-    assert stream.dynamic_stream_settings.preload_stream is False
     stream.add_provider("hls")
     stream.add_provider("hls", timeout=300)
     stream.add_provider("hls", timeout=10)
@@ -485,7 +484,7 @@ async def test_rtsp_loopback_random_path_and_never_leaked(
     "failure_target,exc",
     [
         ("homeassistant.requirements.async_process_requirements", RequirementsNotFound(DOMAIN, [AIORTC_REQUIREMENT])),
-        ("custom_components.bticino_intercom.device_stream.assert_aiortc_hooks", RuntimeError("hook mismatch")),
+        ("custom_components.bticino_intercom.device_stream.assert_aiortc_version", RuntimeError("version mismatch")),
     ],
 )
 async def test_missing_or_broken_aiortc_falls_back_to_direct_path(
@@ -519,25 +518,15 @@ async def test_missing_or_broken_aiortc_falls_back_to_direct_path(
 # --- 8. Exact aiortc version pin & private hook contract ---
 
 
-def test_aiortc_hooks_pinned_and_fails_on_version_or_signature_change() -> None:
-    """Pinned aiortc hooks pass on 1.18.0 and raise immediately when version or signatures change."""
+def test_aiortc_version_check_pinned_and_fails_on_version_change() -> None:
+    """Runtime aiortc version check passes on 1.18.0 and raises immediately on drift."""
     import aiortc
-    from aiortc import RTCRtpReceiver
 
     assert aiortc.__version__ == AIORTC_VERSION
-    assert_aiortc_hooks()
+    assert_aiortc_version()
 
     with patch.object(aiortc, "__version__", "9.9.9"), pytest.raises(RuntimeError, match="Expected aiortc"):
-        assert_aiortc_hooks()
-
-    def _bad_rtp_sig(self, packet):  # missing arrival_time_ms
-        pass
-
-    with (
-        patch.object(RTCRtpReceiver, "_handle_rtp_packet", _bad_rtp_sig),
-        pytest.raises(RuntimeError, match="_handle_rtp_packet signature changed"),
-    ):
-        assert_aiortc_hooks()
+        assert_aiortc_version()
 
 
 # --- 9. Anonymised summary line & 10s no-video WARNING ---
@@ -546,9 +535,12 @@ def test_aiortc_hooks_pinned_and_fails_on_version_or_signature_change() -> None:
 def test_session_summary_format_and_no_secrets() -> None:
     """Summary line carries all required telemetry fields and zero secrets/ids/addresses."""
     m = SessionMetrics()
-    m.observe_packet(96, 1001, 10, 1200, is_video=True, marker=False, keyframe=True)
-    m.observe_packet(96, 1001, 13, 800, is_video=True, marker=True, keyframe=False)  # 2 lost (seq 11, 12)
-    m.observe_packet(111, 2002, 5, 60, is_video=False, marker=False, keyframe=False)
+    m.observe_raw_rtp(96, 1001, 10, 1200, routed=True)
+    m.observe_media(is_video=True, marker=False, keyframe=True)
+    m.observe_raw_rtp(96, 1001, 13, 800, routed=True)  # 2 lost (seq 11, 12)
+    m.observe_media(is_video=True, marker=True, keyframe=False)
+    m.observe_raw_rtp(111, 2002, 5, 60, routed=True)
+    m.observe_media(is_video=False, marker=False, keyframe=False)
     m.srtp_profile = "SRTP_AEAD_AES_256_GCM"
     m.ice_types = "host->srflx"
     line = m.format_summary("last_viewer_left")
@@ -1036,14 +1028,21 @@ async def test_last_viewer_leaving_while_next_viewer_attaches_keeps_relay_alive(
     _offer2, pc2 = await _make_browser_offer(sendrecv_audio=False)
     try:
         await cam.async_handle_async_webrtc_offer(offer1, "v-old", lambda _m: None)
-        # Viewer 2 acquires the relay; before it calls add_sink, viewer 1 leaves!
-        relay = await hub.acquire_unit_relay(EXTERNAL_UNIT_ID)
+        # Viewer 2 acquires the relay as a sink immediately; before it connects, viewer 1 leaves!
+        sink2 = SimpleNamespace(
+            relay=None,
+            on_video_rtp=lambda _p: None,
+            on_audio_rtp=lambda _p: None,
+            on_upstream_closed=lambda _r: None,
+            on_no_video=lambda: None,
+        )
+        relay = await hub.acquire(EXTERNAL_UNIT_ID, sink2)
         await hub.async_close_webrtc_session("v-old")
-        # Relay MUST still be open and NOT terminated because viewer 2 reserved it.
+        # Relay MUST still be open and NOT terminated because sink2 is already in relay._sinks.
         assert not relay.session.is_closed
         mock_signaling_client.send_terminate.assert_not_awaited()
-        # Clean up viewer 2's reservation.
-        await hub.release_reservation(EXTERNAL_UNIT_ID, relay)
+        # Releasing sink2 terminates the device session cleanly.
+        await hub.release(sink2)
         mock_signaling_client.send_terminate.assert_awaited_once_with("handoff-sess")
     finally:
         await _close_pcs(pc1, pc2, *device_pcs)
@@ -1132,7 +1131,7 @@ async def test_sequence_numbers_passed_through_unchanged_preserving_gaps() -> No
     fake_writer.is_closing.return_value = False
     fake_writer.transport.get_write_buffer_size.return_value = 0
     fake_writer.write.side_effect = written.append
-    sink = _RTSPSink(MagicMock(), fake_writer)
+    sink = _RTSPSink(fake_writer)
     sink.playing = True
     sink.channels["video"] = 0
     for seq in (10, 11, 15):
@@ -1149,19 +1148,23 @@ async def test_sequence_numbers_passed_through_unchanged_preserving_gaps() -> No
     async def _cap_send(data: bytes) -> None:
         sent_raw.append(data)
 
-    viewer = WebRTCViewer(MagicMock(), "s1", lambda _m: None)
+    viewer = WebRTCViewer("s1", lambda _m: None)
     viewer._connected = True
     viewer._ext_map = HeaderExtensionsMap()
+    viewer._send_task = asyncio.create_task(viewer._run_sender())
     fake_transport = SimpleNamespace(state="connected", _send_rtp=_cap_send)
     viewer._senders["video"] = SimpleNamespace(transport=fake_transport, _ssrc=999)
-    for seq in (10, 11, 15):
-        pkt = RtpPacket(
-            payload_type=96, marker=1, sequence_number=seq, timestamp=seq * 3000, ssrc=1, payload=b"\x65\x01"
-        )
-        viewer.on_video_rtp(pkt)
-    await asyncio.sleep(0.02)
-    webrtc_seqs = [RtpPacket.parse(raw).sequence_number for raw in sent_raw]
-    assert webrtc_seqs == [10, 11, 15]
+    try:
+        for seq in (10, 11, 15):
+            pkt = RtpPacket(
+                payload_type=96, marker=1, sequence_number=seq, timestamp=seq * 3000, ssrc=1, payload=b"\x65\x01"
+            )
+            viewer.on_video_rtp(pkt)
+        await asyncio.sleep(0.02)
+        webrtc_seqs = [RtpPacket.parse(raw).sequence_number for raw in sent_raw]
+        assert webrtc_seqs == [10, 11, 15]
+    finally:
+        await viewer.close()
 
 
 async def test_remb_ignored_and_pli_fir_throttled_to_one_per_second(mock_signaling_client) -> None:
@@ -1180,8 +1183,9 @@ async def test_remb_ignored_and_pli_fir_throttled_to_one_per_second(mock_signali
     sess._video_rx = SimpleNamespace(_send_rtcp_pli=AsyncMock())
     sess._last_video_ssrc = 12345
 
-    relay = SimpleNamespace(session=sess, add_sink=lambda _s: None)
-    viewer = WebRTCViewer(relay, "v-rtcp", lambda _m: None)
+    relay = SimpleNamespace(session=sess)
+    viewer = WebRTCViewer("v-rtcp", lambda _m: None)
+    viewer.relay = relay
     offer, bpc = await _make_browser_offer(sendrecv_audio=False)
     try:
         await viewer.accept_offer(offer)
@@ -1212,7 +1216,7 @@ def test_slow_rtsp_client_dropped_above_write_buffer_limit() -> None:
     fake_writer = MagicMock()
     fake_writer.is_closing.return_value = False
     fake_writer.transport.get_write_buffer_size.return_value = 2 * 1024 * 1024  # 2 MiB backlog
-    sink = _RTSPSink(MagicMock(), fake_writer)
+    sink = _RTSPSink(fake_writer)
     sink.playing = True
     sink.channels["video"] = 0
     pkt = RtpPacket(payload_type=96, marker=1, sequence_number=1, timestamp=3000, ssrc=1, payload=b"\x65\x01")
@@ -1292,3 +1296,441 @@ async def test_viewers_receive_replaced_error_when_ring_answer_preempts_relay(
         assert any(e.code == "replaced" for e in errors), f"Expected 'replaced' error, got {live_msgs}"
     finally:
         await _close_pcs(bpc, apc, *device_pcs)
+
+
+# --- Second review (FINDINGS-2): faults 1-10 + subprocess Option-OFF check ---
+
+
+async def test_f2_1_ring_answer_does_not_wait_for_slow_ha_stream_stopper(
+    hass: HomeAssistant,
+    mock_auth_handler,
+    mock_account,
+    mock_websocket_client,
+    mock_signaling_client,
+) -> None:
+    """FINDINGS-2 #1: async_release_device terminates the relay first and does NOT wait for slow Stream.stop()."""
+    entry = _relay_config_entry(enabled=True)
+    with patch("homeassistant.requirements.async_process_requirements", new_callable=AsyncMock):
+        await _setup_integration(
+            hass, entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+
+    device_pcs = _wire_fake_device_answer(mock_signaling_client, session_id="slow-stream-sess")
+    hub = hass.data[DOMAIN][entry.entry_id][RELAY_HUB_KEY]
+    cam = _get_camera_entity(hass, EXTERNAL_UNIT_ID)
+    stop_started = asyncio.Event()
+    stop_release = asyncio.Event()
+    order: list[str] = []
+
+    async def _slow_stopper() -> None:
+        order.append("stream_stop_start")
+        stop_started.set()
+        await stop_release.wait()
+
+    hub.register_stream_stopper(EXTERNAL_UNIT_ID, _slow_stopper)
+    orig_term = mock_signaling_client.send_terminate
+
+    async def _track_term(sid: str):
+        order.append(f"terminate:{sid}")
+        return await orig_term(sid)
+
+    mock_signaling_client.send_terminate = AsyncMock(side_effect=_track_term)
+    offer, bpc = await _make_browser_offer(sendrecv_audio=False)
+    try:
+        await cam.async_handle_async_webrtc_offer(offer, "v-slow-stream", lambda _m: None)
+        # Must return well under 0.5 s even while Stream.stop() is blocked!
+        await asyncio.wait_for(hub.async_release_device(EXTERNAL_UNIT_ID, "ring_preempt"), timeout=0.5)
+        assert order[0] == "terminate:slow-stream-sess", f"Expected terminate before stream stop, got {order}"
+        stop_release.set()
+        await asyncio.sleep(0.05)
+    finally:
+        stop_release.set()
+        await _close_pcs(bpc, *device_pcs)
+
+
+async def test_f2_2_concurrent_stop_waits_for_in_flight_terminate(mock_signaling_client) -> None:
+    """FINDINGS-2 #2 (F5): a second stop() awaits the first stop()'s in-flight send_terminate before returning."""
+    device_pcs = _wire_fake_device_answer(mock_signaling_client, session_id="inflight-term-sess")
+    term_entered = asyncio.Event()
+    term_finish = asyncio.Event()
+
+    async def _slow_terminate(sid: str) -> None:
+        term_entered.set()
+        await term_finish.wait()
+
+    mock_signaling_client.send_terminate = AsyncMock(side_effect=_slow_terminate)
+    sess = DeviceLiveSession(
+        signaling=mock_signaling_client,
+        device_id=BRIDGE_MAC,
+        module_id=EXTERNAL_UNIT_ID,
+        on_video=lambda _p: None,
+        on_audio=lambda _p: None,
+    )
+    try:
+        await sess.start()
+        bg_stop = asyncio.create_task(sess.stop("device_failed"))
+        await asyncio.wait_for(term_entered.wait(), timeout=2.0)
+
+        second_stop = asyncio.create_task(sess.stop("ring_preempt"))
+        await asyncio.sleep(0.05)
+        assert not second_stop.done(), "Second stop() returned before in-flight terminate finished!"
+
+        term_finish.set()
+        await asyncio.wait_for(asyncio.gather(bg_stop, second_stop), timeout=2.0)
+        mock_signaling_client.send_terminate.assert_awaited_once_with("inflight-term-sess")
+    finally:
+        term_finish.set()
+        await _close_pcs(*device_pcs)
+
+
+def test_f2_3_sps_and_pps_are_not_counted_as_keyframes() -> None:
+    """FINDINGS-2 #3 (F10): only IDR (NAL 5 / FU-A 5 / STAP-A containing 5) is a keyframe; SPS/PPS are not."""
+    from custom_components.bticino_intercom.device_stream import parse_h264_rtp
+
+    kf_sps, sps, _ = parse_h264_rtp(b"\x67\x42\xe0\x1f")
+    kf_pps, _, pps = parse_h264_rtp(b"\x68\xce\x3c\x80")
+    kf_idr, _, _ = parse_h264_rtp(b"\x65\x88\x84")
+    kf_fua_idr, _, _ = parse_h264_rtp(b"\x7c\x85\x00\x01")
+    kf_p, _, _ = parse_h264_rtp(b"\x41\x9a\x01")
+
+    assert kf_sps is False and sps is not None
+    assert kf_pps is False and pps is not None
+    assert kf_idr is True
+    assert kf_fua_idr is True
+    assert kf_p is False
+
+
+def test_f2_4_rtsp_keyframe_gate_does_not_open_before_play() -> None:
+    """FINDINGS-2 #4 (F8): packets arriving before PLAY must not latch _seen_kf and leak P-frames first."""
+    from aiortc.rtp import RtpPacket
+
+    from custom_components.bticino_intercom.relay import _RTSPSink
+
+    written: list[bytes] = []
+    fake_writer = MagicMock()
+    fake_writer.is_closing.return_value = False
+    fake_writer.transport.get_write_buffer_size.return_value = 0
+    fake_writer.write.side_effect = written.append
+
+    sink = _RTSPSink(fake_writer)
+    sink.channels["video"] = 0
+    # IDR arrives while playing=False (during DESCRIBE/SETUP).
+    sink.on_video_rtp(
+        RtpPacket(payload_type=96, marker=1, sequence_number=1, timestamp=3000, ssrc=1, payload=b"\x65\x01")
+    )
+    assert written == []
+
+    # Now PLAY starts; a P-frame arrives first -> MUST be dropped until a post-PLAY IDR arrives!
+    sink.playing = True
+    sink.on_video_rtp(
+        RtpPacket(payload_type=96, marker=1, sequence_number=2, timestamp=6000, ssrc=1, payload=b"\x41\x01")
+    )
+    assert written == [], "P-frame leaked before post-PLAY IDR!"
+    sink.on_video_rtp(
+        RtpPacket(payload_type=96, marker=1, sequence_number=3, timestamp=9000, ssrc=1, payload=b"\x65\x02")
+    )
+    assert len(written) == 1
+
+
+async def test_f2_5_cancellation_during_start_cleans_hub_pc_and_terminates_once(
+    hass: HomeAssistant, mock_signaling_client
+) -> None:
+    """FINDINGS-2 #5 (F3): cancelling a task mid-start leaves nothing in _relays, closes PC, terminates once."""
+    offer_sent = asyncio.Event()
+
+    async def _hanging_offer(*, device_id, sdp, module_id=None, handler=None, **_kwargs):
+        offer_sent.set()
+        return "cancel-start-sess"
+
+    mock_signaling_client.send_offer.side_effect = _hanging_offer
+    hub = RelayHub(
+        hass,
+        MagicMock(
+            main_device_id=BRIDGE_MAC,
+            turn_servers=[],
+            untaken_call=lambda _m: False,
+            has_taken_call=lambda _m: False,
+            async_set_live_view=lambda _m, _v: None,
+        ),
+        mock_signaling_client,
+    )
+    await hub.async_start()
+    try:
+        dummy_sink = SimpleNamespace(
+            relay=None,
+            on_video_rtp=lambda _p: None,
+            on_audio_rtp=lambda _p: None,
+            on_upstream_closed=lambda _r: None,
+            on_no_video=lambda: None,
+        )
+        task = asyncio.create_task(hub.acquire(EXTERNAL_UNIT_ID, dummy_sink))
+        await asyncio.wait_for(offer_sent.wait(), timeout=2.0)
+        relay = hub._relays[EXTERNAL_UNIT_ID]
+        pc = relay.session._pc
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+
+        assert EXTERNAL_UNIT_ID not in hub._relays
+        assert pc is not None and pc.connectionState == "closed"
+        mock_signaling_client.send_terminate.assert_awaited_once_with("cancel-start-sess")
+
+        # Also prove DeviceLiveSession.start() itself cleans up on direct CancelledError.
+        offer_sent.clear()
+        mock_signaling_client.send_terminate.reset_mock()
+        direct = DeviceLiveSession(
+            signaling=mock_signaling_client,
+            device_id=BRIDGE_MAC,
+            module_id=EXTERNAL_UNIT_ID,
+            on_video=lambda _p: None,
+            on_audio=lambda _p: None,
+        )
+        direct_task = asyncio.create_task(direct.start())
+        await asyncio.wait_for(offer_sent.wait(), timeout=2.0)
+        direct_pc = direct._pc
+        direct_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await direct_task
+        assert direct.is_closed
+        assert direct_pc is not None and direct_pc.connectionState == "closed"
+        mock_signaling_client.send_terminate.assert_awaited_once_with("cancel-start-sess")
+    finally:
+        await hub.async_shutdown()
+
+
+async def test_f2_6_camera_record_duration_not_clamped_to_25s(
+    hass: HomeAssistant,
+    mock_auth_handler,
+    mock_account,
+    mock_websocket_client,
+    mock_signaling_client,
+) -> None:
+    """FINDINGS-2 #6 (F11): camera.record ('recorder' provider) keeps its full duration while HLS is clamped."""
+    entry = _relay_config_entry(enabled=True)
+    with patch("homeassistant.requirements.async_process_requirements", new_callable=AsyncMock):
+        await _setup_integration(
+            hass, entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+
+    cam = _get_camera_entity(hass, EXTERNAL_UNIT_ID)
+    calls: list[tuple[str, int | None]] = []
+    fake_stream = SimpleNamespace(
+        dynamic_stream_settings=SimpleNamespace(preload_stream=False),
+        add_provider=lambda fmt, timeout=None: calls.append((fmt, timeout)),
+        stop=AsyncMock(),
+    )
+    with patch(
+        "homeassistant.components.camera.Camera.async_create_stream", new_callable=AsyncMock, return_value=fake_stream
+    ):
+        stream = await cam.async_create_stream()
+
+    stream.add_provider("recorder", timeout=30)
+    stream.add_provider("recorder", timeout=120)
+    stream.add_provider("hls", timeout=300)
+    assert calls == [("recorder", 30), ("recorder", 120), ("hls", STREAM_IDLE_TIMEOUT_SECONDS)]
+
+
+async def test_f2_7_failed_setup_does_not_leak_rtsp_server(
+    hass: HomeAssistant,
+    mock_auth_handler,
+    mock_account,
+    mock_websocket_client,
+    mock_signaling_client,
+) -> None:
+    """FINDINGS-2 #7 (F14): ConfigEntryNotReady during first_refresh must not start or leak an RTSP server."""
+    from pybticino.exceptions import ApiError
+
+    entry = _relay_config_entry(enabled=True)
+    mock_account.async_update_topology.side_effect = ApiError(500, "cloud down")
+    servers_started: list[object] = []
+    orig_start_server = asyncio.start_server
+
+    async def _spy_start_server(*args, **kwargs):
+        srv = await orig_start_server(*args, **kwargs)
+        servers_started.append(srv)
+        return srv
+
+    with (
+        patch("homeassistant.requirements.async_process_requirements", new_callable=AsyncMock),
+        patch("asyncio.start_server", side_effect=_spy_start_server),
+    ):
+        await _setup_integration(
+            hass, entry, mock_auth_handler, mock_account, mock_websocket_client, mock_signaling_client
+        )
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert servers_started == [], f"Leaked RTSP server socket on setup retry: {servers_started}"
+
+
+async def test_f2_8_duplicate_describe_releases_first_sink_and_udp_setup_returns_461(
+    hass: HomeAssistant, mock_signaling_client
+) -> None:
+    """FINDINGS-2 #8 (F16): second DESCRIBE releases first sink; UDP SETUP without interleaved returns 461."""
+    device_pcs = _wire_fake_device_answer(mock_signaling_client, session_id="rtsp-f16-sess")
+    hub = RelayHub(
+        hass,
+        MagicMock(
+            main_device_id=BRIDGE_MAC,
+            turn_servers=[],
+            untaken_call=lambda _m: False,
+            has_taken_call=lambda _m: False,
+            async_set_live_view=lambda _m, _v: None,
+        ),
+        mock_signaling_client,
+    )
+    await hub.async_start()
+    url = hub.rtsp_url(EXTERNAL_UNIT_ID)
+    assert url is not None
+    port = int(url.split(":")[2].split("/")[0])
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+
+        async def _req(req_str: str) -> str:
+            writer.write(req_str.encode())
+            await writer.drain()
+            status = (await reader.readline()).decode("latin1")
+            clen = 0
+            while hline := (await reader.readline()).decode("latin1").strip():
+                if hline.lower().startswith("content-length:"):
+                    clen = int(hline.split(":", 1)[1].strip())
+            if clen:
+                await reader.readexactly(clen)
+            return status
+
+        assert "200" in await _req(f"DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        assert "200" in await _req(f"DESCRIBE {url} RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+        # UDP SETUP without interleaved -> must answer 461 Unsupported Transport!
+        udp_status = await _req(
+            f"SETUP rtsp://127.0.0.1:{port}/live/track0 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP;unicast;client_port=5000-5001\r\n\r\n"
+        )
+        assert "461" in udp_status, f"Expected 461 for UDP SETUP, got {udp_status!r}"
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.15)
+        # First sink MUST have been released on second DESCRIBE -> closing socket terminates device!
+        mock_signaling_client.send_terminate.assert_awaited_once_with("rtsp-f16-sess")
+    finally:
+        await hub.async_shutdown()
+        await _close_pcs(*device_pcs)
+
+
+def test_f2_9_single_active_talker_and_negotiated_opus_pt_only(mock_signaling_client) -> None:
+    """FINDINGS-2 #9 (F12b + Suspicion 5): only last talking viewer feeds _talk_queue, and non-Opus PT is ignored."""
+    from aiortc.rtp import RtpPacket
+
+    from custom_components.bticino_intercom.relay import WebRTCViewer
+
+    sess = DeviceLiveSession(
+        signaling=mock_signaling_client,
+        device_id=BRIDGE_MAC,
+        module_id=EXTERNAL_UNIT_ID,
+        on_video=lambda _p: None,
+        on_audio=lambda _p: None,
+    )
+    v1 = WebRTCViewer("v1", lambda _m: None)
+    v2 = WebRTCViewer("v2", lambda _m: None)
+    sess.set_talker(v1)
+    sess.set_talker(v2)  # v2 is now the sole active talker
+
+    sess.push_talk_opus(v1, b"SILENCE_FROM_V1")
+    sess.push_talk_opus(v2, b"VOICE_FROM_V2")
+    assert sess._talk_queue.qsize() == 1
+    assert sess._talk_queue.get_nowait() == b"VOICE_FROM_V2"
+
+    # Non-Opus PT (e.g. telephone-event PT 101 when negotiated Opus is 111) is dropped by WebRTCViewer.
+    v2.relay = SimpleNamespace(session=sess)
+    v2._pts["audio"] = 111
+    v2._handle_browser_audio(RtpPacket(payload_type=101, sequence_number=1, timestamp=960, ssrc=1, payload=b"DTMF"))
+    v2._handle_browser_audio(RtpPacket(payload_type=111, sequence_number=2, timestamp=1920, ssrc=1, payload=b"OPUS"))
+    assert sess._talk_queue.qsize() == 1
+    assert sess._talk_queue.get_nowait() == b"OPUS"
+
+
+async def test_f2_10_unexpected_exception_text_not_leaked_to_viewer_or_warning(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    mock_signaling_client,
+) -> None:
+    """FINDINGS-2 #10 (Suspicion 6): raw unexpected exception text stays out of WARNING log and WebRTCError."""
+    caplog.set_level(logging.WARNING)
+    hub = RelayHub(
+        hass,
+        MagicMock(
+            main_device_id=BRIDGE_MAC,
+            turn_servers=[],
+            untaken_call=lambda _m: False,
+            has_taken_call=lambda _m: False,
+            async_set_live_view=lambda _m, _v: None,
+        ),
+        mock_signaling_client,
+    )
+    await hub.async_start()
+    secret = "turn-secret-host.internal:3478/tok123"
+    mock_signaling_client.ensure_ready.side_effect = OSError(f"boom {secret}")
+    msgs: list[object] = []
+    offer, bpc = await _make_browser_offer(sendrecv_audio=False)
+    try:
+        await hub.async_handle_webrtc_offer(EXTERNAL_UNIT_ID, offer, "v-err", msgs.append)
+    finally:
+        await hub.async_shutdown()
+        await _close_pcs(bpc)
+
+    assert len(msgs) == 1 and isinstance(msgs[0], WebRTCError)
+    assert secret not in msgs[0].message
+    assert secret not in caplog.text
+    assert "OSError" in caplog.text
+
+
+def test_f2_option_off_subprocess_imports_no_aiortc() -> None:
+    """FINDINGS-2 Tests: in a clean subprocess, importing integration/camera/config_flow loads zero aiortc modules."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+for blocked in ("aiortc", "aioice", "pylibsrtp"):
+    sys.modules[blocked] = None
+import custom_components.bticino_intercom
+import custom_components.bticino_intercom.camera
+import custom_components.bticino_intercom.config_flow
+import custom_components.bticino_intercom.diagnostics
+leaked = [m for m in sys.modules if m.startswith(("custom_components.bticino_intercom.relay", "custom_components.bticino_intercom.device_stream"))]
+assert not leaked, f"Relay modules loaded with option off: {leaked}"
+"""
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_aiortc_private_hooks_match_pinned_version() -> None:
+    """FINDINGS-2 Less code: full signature/attribute check of every aiortc private hook used lives in tests."""
+    import inspect
+
+    import aiortc
+    import aiortc.codecs as codecs
+    from aiortc import RTCDtlsTransport, RTCPeerConnection, RTCRtpReceiver, RTCRtpSender
+    from aiortc.rtcrtpreceiver import StreamStatistics
+    from aiortc.rtp import RtcpPacket, RtcpPsfbPacket, RtcpSrPacket
+
+    assert aiortc.__version__ == AIORTC_VERSION
+    assert list(inspect.signature(RTCRtpReceiver._handle_rtp_packet).parameters) == [
+        "self",
+        "packet",
+        "arrival_time_ms",
+    ]
+    assert list(inspect.signature(RTCRtpReceiver._send_rtcp_pli).parameters) == ["self", "media_ssrc"]
+    for obj, attr in (
+        (RTCDtlsTransport, "_send_rtp"),
+        (RTCDtlsTransport, "_handle_rtp_data"),
+        (RTCDtlsTransport, "_handle_rtcp_data"),
+        (RtcpPacket, "parse"),
+        (StreamStatistics, "add"),
+    ):
+        assert callable(getattr(obj, attr, None))
+    assert RtcpPsfbPacket is not None and RtcpSrPacket is not None
+    assert "_ssrc" in inspect.getsource(RTCRtpSender.__init__)
+    assert "__remote_streams" in inspect.getsource(RTCRtpReceiver.__init__)
+    assert "__iceTransports" in inspect.getsource(RTCPeerConnection.__init__)
+    assert "_ssl" in inspect.getsource(RTCDtlsTransport._setup_srtp)
+    assert "_query_consent_task" in inspect.getsource(__import__("aioice.ice", fromlist=["Connection"]).Connection)
+    assert isinstance(codecs.CODECS, dict) and isinstance(codecs.HEADER_EXTENSIONS, dict)

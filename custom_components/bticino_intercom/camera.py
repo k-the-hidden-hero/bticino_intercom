@@ -385,13 +385,14 @@ class BticinoWebRTCCamera(_VisitorCamera):
         stream = await super().async_create_stream()
         if stream is None or self._relay_hub is None:
             return stream
-        stream.dynamic_stream_settings.preload_stream = False
         if not getattr(stream, "_bticino_idle_wrapped", False):
             from .relay import STREAM_IDLE_TIMEOUT_SECONDS
 
             orig_add_provider = stream.add_provider
 
             def _add_provider_short_idle(fmt: str, timeout: int | None = None):
+                if fmt == "recorder":
+                    return orig_add_provider(fmt, timeout=timeout)
                 clamped = (
                     min(timeout, STREAM_IDLE_TIMEOUT_SECONDS) if timeout is not None else STREAM_IDLE_TIMEOUT_SECONDS
                 )
