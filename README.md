@@ -138,6 +138,7 @@ By default, live video goes straight between the browser and the intercom. The i
 - Entrance cameras expose a local RTSP stream (`127.0.0.1` only) carrying H264 video and Opus audio for Home Assistant's `stream` component, unlocking HLS, Cast/TV (`camera.play_stream`), HomeKit Bridge and `camera.record`. Because Home Assistant's `stream` component accepts only AAC and MP3 audio, HLS, Cast and `camera.record` have video only (no sound). HomeKit Bridge runs its own `ffmpeg` against the local RTSP stream and can decode/transcode Opus when audio is enabled in HomeKit (not yet verified on a real Apple Home hub).
 - Incoming calls are still answered directly between the browser and the intercom, and Call Home is unchanged.
 - Turning the option on installs `aiortc` on demand; if it cannot be installed or started, the integration logs a warning and falls back to the direct path.
+- Keep Home Assistant's **Preload stream** camera setting off: preloading would hold one of the intercom's peer slots permanently.
 
 ### Light as Lock mode
 
