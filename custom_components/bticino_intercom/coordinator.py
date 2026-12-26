@@ -612,7 +612,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         session_desc = extra_params.get("data", {}).get("session_description") or {}
         device_id = extra_params.get("device_id")
         session_id = extra_params.get("session_id")
-        module_id = session_desc.get("module_id") or self._resolve_calling_module()
+        module_id = session_desc.get("module_id")
+        if module_id not in self.data.get("modules", {}):
+            # Also an entrance that the cloud does not list (#128): its ring
+            # belongs to the home's only external unit, or to no entity.
+            module_id = self._resolve_calling_module() or module_id
         # Fall back to the bridge's MAC when it cannot be told which unit rings.
         display_id = module_id or device_id
         if not display_id:
@@ -930,6 +934,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             self.mark_call_answered(
                 session_id, EVENT_TYPE_ACCEPTED_CALL if taken_here else EVENT_TYPE_ANSWERED_ELSEWHERE
             )
+            if call is None and not taken_here:
+                # Its offer can still come, late, as a phone push: it must not ring.
+                self._mark_session_closed(session_id)
             logbook_event, text = EVENT_LOGBOOK_ACCEPTED_CALL, "Call Accepted"
 
         self.data[DATA_LAST_EVENT] = {

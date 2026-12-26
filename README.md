@@ -18,10 +18,11 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 >
 > If your device uses the old "BTicino Door Entry" app, it is not compatible. BTicino has announced migration to the Netatmo platform — check with BTicino support for your device's status.
 >
-> EasyKit WiFi kits (e.g. 310913, 360910) are supported since v2.0.4. On some models the
-> video of a ring arrives only as a phone notification (FCM), so Home Assistant rings and
-> shows the photo, but cannot answer yet: EasyKit (`BDIY`), Classe 300 EOS (`BNCX`), some
-> Classe 100X (`BNC1`, hardware 200) and HDL (`BPAC`). The work is under way in [#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72).
+> EasyKit WiFi kits (e.g. 310913, 360910) are supported since v2.0.4. Some models send the
+> video of a ring only to phones: EasyKit (`BDIY`), Classe 300 EOS (`BNCX`), some
+> Classe 100X (`BNC1`, hardware 200) and HDL (`BPAC`). Since v2.0.5 Home Assistant registers
+> as one more phone of your Netatmo account, so it can answer on these too. If yours does
+> not, [#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72) is the place to tell us.
 
 ---
 
@@ -72,7 +73,7 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
 
-The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. On the models whose video arrives only as a phone notification (see the note at the top) there is nothing to end from here: only Home Assistant stops ringing.
+The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. When the video of the ring has not reached Home Assistant there is nothing to end from here: only Home Assistant stops ringing.
 
 ### While the doorbell rings
 
@@ -247,8 +248,9 @@ A connection that died without closing, for example after a router restart, is n
 1. **Startup**: authenticates via OAuth2, fetches home topology, creates entities
 2. **Polling** (every 5 min): refreshes module status, event history, bridge diagnostics and the Classe 300X settings. The list of modules is read once an hour
 3. **WebSocket push**: real-time call events (ring, answer, terminate) update entities immediately
-4. **WebRTC signaling**: on-demand live video via a separate signaling WebSocket (`appws/`)
-5. **Actions**: lock/unlock and light on/off send commands via the REST API
+4. **Phone notifications**: some models send the video of a ring only to phones, so Home Assistant registers with Google and Netatmo as one more phone. Removing the integration removes it from the Netatmo account. Two installations on one account are two phones, and both get the calls. A copy of an installation (a restored backup) is the same phone as the original, and Google delivers only to the one that connected last: on the copy, remove the integration and add it again, then reload it on the original
+5. **WebRTC signaling**: on-demand live video via a separate signaling WebSocket (`appws/`)
+6. **Actions**: lock/unlock and light on/off send commands via the REST API
 
 ---
 

@@ -826,15 +826,31 @@ async def test_reject_checks_the_connection_first(hass, home, ws_rtc_offer):
     assert home.coordinator.active_call is None
 
 
-async def test_a_reject_without_a_connection_says_so_and_keeps_the_ring(hass, home, ws_rtc_offer):
+@pytest.mark.usefixtures("photo_arrives")
+async def test_a_reject_without_a_connection_says_so_and_keeps_the_ring(hass, home):
     home.signaling.ensure_ready.side_effect = PyBticinoException("not connected")
-    await home.push(ws_rtc_offer)
 
     with pytest.raises(HomeAssistantError):
         await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
 
     assert home.ringing().state == "on"
     assert home.coordinator.active_call is not None
+
+
+async def test_a_connection_lost_while_a_reject_waits_keeps_the_ring(hass, home, ws_rtc_offer, ws_incoming_call):
+    """The ring is still there to reject again."""
+    await home.push(ws_rtc_offer)
+    reject = hass.async_create_task(hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True))
+    await asyncio.sleep(0.01)
+    home.signaling.ensure_ready.side_effect = PyBticinoException("not connected")
+    await home.coordinator._handle_websocket_message(ws_incoming_call)
+    with pytest.raises(HomeAssistantError):
+        await reject
+    assert home.ringing().state == "on"
+
+    home.signaling.ensure_ready.side_effect = None
+    await hass.services.async_call(DOMAIN, "reject_call", {}, blocking=True)
+    home.signaling.refuse_call.assert_awaited_once()
 
 
 @pytest.mark.usefixtures("photo_arrives")
@@ -1020,6 +1036,38 @@ async def test_a_call_hung_up_right_after_the_answer_is_an_answered_one(hass, ho
     home.coordinator.hang_up_call(SESSION_ID)
     await home.push(_push(ws_accepted_call, SESSION_ID))
     assert home.history()["event_type"] == EVENT_TYPE_ACCEPTED_CALL
+
+
+async def test_an_offer_that_comes_after_somebody_answered_does_not_ring(
+    hass, home, ws_rtc_offer, ws_incoming_call, ws_accepted_call
+):
+    """With two entrances only the offer opens the call, and a phone push can be late."""
+    await home.push(_push(ws_incoming_call, SESSION_ID))
+    await home.push(_push(ws_accepted_call, SESSION_ID))
+    await home.push(ws_rtc_offer)
+    assert home.ringing().state == "off"
+    assert home.coordinator.active_call is None
+
+
+# --- An entrance that the cloud does not list (#128) --------------------------------
+
+
+async def test_a_ring_from_an_unlisted_entrance_rings_at_the_only_one(hass, home, ws_rtc_offer):
+    """The inner door of a building rings with an id that is not in the home."""
+    del home.coordinator.data["modules"][EXTERNAL_UNIT_2_ID]
+    await home.push(_push(ws_rtc_offer, SESSION_ID, "inner-door"))
+    assert home.ringing().state == "on"
+    await home.open_camera("card")
+    home.signaling.send_answer.assert_awaited_once()
+    home.signaling.send_offer.assert_not_awaited()
+
+
+async def test_a_ring_from_an_unlisted_entrance_turns_on_no_wrong_doorbell(hass, home, ws_rtc_offer):
+    """With two entrances nothing says which one is meant, and the event still names it."""
+    events = async_capture_events(hass, f"{DOMAIN}_call")
+    await home.push(_push(ws_rtc_offer, SESSION_ID, "inner-door"))
+    assert [home.ringing(unit).state for unit in (EXTERNAL_UNIT_ID, EXTERNAL_UNIT_2_ID)] == ["off", "off"]
+    assert [event.data["module_id"] for event in events] == ["inner-door"]
 
 
 # --- The visitor's picture ---------------------------------------------------------

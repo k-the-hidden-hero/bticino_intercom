@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -348,6 +348,13 @@ def mock_signaling_client() -> AsyncMock:
     mock_sig = create_autospec(SignalingClient, instance=True)
     mock_sig.is_connected = False
     return mock_sig
+
+
+@pytest.fixture(autouse=True)
+def mock_fcm_client() -> Generator[MagicMock]:
+    """Replace the class that receives calls as a phone: no test may register one with Google."""
+    with patch("custom_components.bticino_intercom.FcmClient", autospec=True) as fcm_client:
+        yield fcm_client
 
 
 async def _setup_integration(
