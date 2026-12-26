@@ -72,7 +72,7 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
 
-The `bticino_intercom.reject_call` action asks the intercom to end the ring, and fails when the request cannot be sent. A call that somebody has already answered goes on. On the models whose video arrives only as a phone notification (see the note at the top) there is nothing to end from here: only Home Assistant stops ringing.
+The `bticino_intercom.reject_call` action rejects the ring for Home Assistant, and fails when the request cannot be sent. The intercom and the phones can go on ringing: on a Classe 100X the ring still lasts its 25 seconds. A call that somebody has already answered goes on. On the models whose video arrives only as a phone notification (see the note at the top) there is nothing to end from here: only Home Assistant stops ringing.
 
 ### While the doorbell rings
 
