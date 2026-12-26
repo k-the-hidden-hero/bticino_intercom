@@ -31,7 +31,8 @@
           "history_enabled": "Anrufverlauf speichern (Schnappschüsse und Vorschaubilder auf der Festplatte)",
           "history_retention_days": "Aufbewahrungsdauer der Anrufe in Tagen",
           "history_max_events": "Maximale Anzahl gespeicherter Anrufe",
-          "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto"
+          "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto",
+          "video_relay": "Live-Video für Firefox, TV und HomeKit weiterleiten (experimentell)"
         }
       }
     },
@@ -56,7 +57,8 @@
           "history_enabled": "Anrufverlauf speichern (Schnappschüsse und Vorschaubilder auf der Festplatte)",
           "history_retention_days": "Aufbewahrungsdauer der Anrufe in Tagen",
           "history_max_events": "Maximale Anzahl gespeicherter Anrufe",
-          "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto"
+          "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto",
+          "video_relay": "Live-Video für Firefox, TV und HomeKit weiterleiten (experimentell)"
         }
       }
     }

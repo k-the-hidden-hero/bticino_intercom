@@ -31,7 +31,8 @@
           "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
           "history_retention_days": "Numărul de zile de păstrare a apelurilor",
           "history_max_events": "Numărul maxim de apeluri salvate",
-          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie"
+          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie",
+          "video_relay": "Retransmite video live pentru Firefox, TV și HomeKit (experimental)"
         }
       }
     },
@@ -56,7 +57,8 @@
           "history_enabled": "Salvați istoricul apelurilor (instantanee și miniaturi pe disc)",
           "history_retention_days": "Numărul de zile de păstrare a apelurilor",
           "history_max_events": "Numărul maxim de apeluri salvate",
-          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie"
+          "placeholder_color": "Culoarea imaginii pentru apelurile fără fotografie",
+          "video_relay": "Retransmite video live pentru Firefox, TV și HomeKit (experimental)"
         }
       }
     }

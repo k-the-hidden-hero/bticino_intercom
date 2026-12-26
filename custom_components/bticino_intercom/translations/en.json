@@ -31,7 +31,8 @@
           "history_enabled": "Save call history (snapshots + vignettes on disk)",
           "history_retention_days": "Days to keep calls",
           "history_max_events": "Maximum number of stored calls",
-          "placeholder_color": "Color of the picture for calls without a photo"
+          "placeholder_color": "Color of the picture for calls without a photo",
+          "video_relay": "Relay live video for Firefox, TV and HomeKit (experimental)"
         }
       }
     },
@@ -56,7 +57,8 @@
           "history_enabled": "Save call history (snapshots + vignettes on disk)",
           "history_retention_days": "Days to keep calls",
           "history_max_events": "Maximum number of stored calls",
-          "placeholder_color": "Color of the picture for calls without a photo"
+          "placeholder_color": "Color of the picture for calls without a photo",
+          "video_relay": "Relay live video for Firefox, TV and HomeKit (experimental)"
         }
       }
     }

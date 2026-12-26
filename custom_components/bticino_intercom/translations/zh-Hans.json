@@ -31,7 +31,8 @@
           "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
           "history_retention_days": "通话保留天数",
           "history_max_events": "保存通话的最大数量",
-          "placeholder_color": "无照片呼叫所显示图片的颜色"
+          "placeholder_color": "无照片呼叫所显示图片的颜色",
+          "video_relay": "为 Firefox、电视和 HomeKit 中继实时视频（实验性）"
         }
       }
     },
@@ -56,7 +57,8 @@
           "history_enabled": "保存通话记录（快照和缩略图存储在磁盘上）",
           "history_retention_days": "通话保留天数",
           "history_max_events": "保存通话的最大数量",
-          "placeholder_color": "无照片呼叫所显示图片的颜色"
+          "placeholder_color": "无照片呼叫所显示图片的颜色",
+          "video_relay": "为 Firefox、电视和 HomeKit 中继实时视频（实验性）"
         }
       }
     }

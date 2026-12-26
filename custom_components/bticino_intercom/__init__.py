@@ -46,6 +46,7 @@ from .const import (
     DOMAIN,
     INCOMING_CALL_WAIT_SECONDS,
     OPT_PLACEHOLDER_COLOR,
+    OPT_VIDEO_RELAY,
     PLACEHOLDER_AUTOMATIC,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
@@ -71,7 +72,39 @@ ACCOUNT_KEY = "account"
 COORDINATOR_KEY = "coordinator"
 START_LISTENER_REMOVE_KEY = "start_listener_remove"
 HISTORY_KEY = "history"
+RELAY_HUB_KEY = "relay_hub"
 HISTORY_VIEW_FLAG = f"{DOMAIN}_history_view_registered"
+
+
+async def _async_setup_relay_hub(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: BticinoIntercomCoordinator,
+    signaling_client: SignalingClient,
+):
+    """Install aiortc on demand and start the live-view relay when opted in.
+
+    When the experimental option is off, nothing is installed or imported.
+    Any installation, hook-version, or socket error falls back cleanly to the
+    direct WebRTC path without taking the integration down.
+    """
+    if not entry.options.get(OPT_VIDEO_RELAY, False):
+        return None
+    try:
+        from homeassistant.requirements import async_process_requirements
+
+        from .device_stream import AIORTC_REQUIREMENT, assert_aiortc_hooks
+
+        await async_process_requirements(hass, DOMAIN, [AIORTC_REQUIREMENT], is_built_in=False)
+        await hass.async_add_executor_job(assert_aiortc_hooks)
+        from .relay import RelayHub
+
+        hub = RelayHub(hass, coordinator, signaling_client)
+        await hub.async_start()
+        return hub
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.warning("Experimental video relay unavailable (%s); using direct WebRTC", err)
+        return None
 
 
 def _next_websocket_retry(
@@ -251,6 +284,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if history_enabled:
         coordinator.history = history_store
 
+    relay_hub = await _async_setup_relay_hub(hass, entry, coordinator, signaling_client)
+
     # Store everything in hass.data
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         COORDINATOR_KEY: coordinator,
@@ -258,6 +293,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         SIGNALING_CLIENT_KEY: signaling_client,
         ACCOUNT_KEY: account,
         HISTORY_KEY: coordinator.history,
+        RELAY_HUB_KEY: relay_hub,
     }
 
     # Register the HTTP view once per HA instance.
@@ -616,10 +652,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Store the removal function for the start listener
     hass.data[DOMAIN][entry.entry_id][START_LISTENER_REMOVE_KEY] = start_listener_remove
 
-    # Cancel WebSocket task on HA shutdown to prevent blocking
+    # Cancel WebSocket task and close relay sessions on HA shutdown
     async def _async_cancel_websocket_on_stop(event: HAEvent) -> None:
-        """Cancel the WebSocket manager task when HA is stopping."""
+        """Cancel the WebSocket manager task and terminate relay sessions on HA stop."""
         entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        if hub := entry_data.pop(RELAY_HUB_KEY, None):
+            await hub.async_shutdown("ha_stop")
         ws_task = entry_data.get(WEBSOCKET_TASK_KEY)
         if ws_task and not ws_task.done():
             _LOGGER.debug("Cancelling WebSocket manager task on HA stop.")
@@ -667,6 +705,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+    if entry_data and (hub := entry_data.pop(RELAY_HUB_KEY, None)):
+        await hub.async_shutdown("unload")
 
     # The signaling connection goes last: the cameras just used it to hand
     # their open sessions back to the device.

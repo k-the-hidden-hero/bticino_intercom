@@ -38,6 +38,7 @@ test = [
     "pytest-asyncio",
     "pytest-homeassistant-custom-component",
     "freezegun",
+    "aiortc==1.18.0",
 ]
 
 [tool.pytest.ini_options]

@@ -89,6 +89,7 @@ HISTORY_MAX_MAX_EVENTS = 5000
 OPT_HISTORY_ENABLED = "history_enabled"
 OPT_HISTORY_RETENTION_DAYS = "history_retention_days"
 OPT_HISTORY_MAX_EVENTS = "history_max_events"
+OPT_VIDEO_RELAY = "video_relay"
 
 # The picture for a call without a photo: a colour for all the entrances, or
 # one that each takes from its name. As hue and strength.

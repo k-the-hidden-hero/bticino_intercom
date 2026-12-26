@@ -31,7 +31,8 @@
           "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
           "history_retention_days": "Dias de conservação das chamadas",
           "history_max_events": "Número máximo de chamadas guardadas",
-          "placeholder_color": "Cor da imagem para chamadas sem foto"
+          "placeholder_color": "Cor da imagem para chamadas sem foto",
+          "video_relay": "Retransmitir vídeo em direto para Firefox, TV e HomeKit (experimental)"
         }
       }
     },
@@ -56,7 +57,8 @@
           "history_enabled": "Guardar o histórico de chamadas (instantâneos e miniaturas no disco)",
           "history_retention_days": "Dias de conservação das chamadas",
           "history_max_events": "Número máximo de chamadas guardadas",
-          "placeholder_color": "Cor da imagem para chamadas sem foto"
+          "placeholder_color": "Cor da imagem para chamadas sem foto",
+          "video_relay": "Retransmitir vídeo em direto para Firefox, TV e HomeKit (experimental)"
         }
       }
     }
