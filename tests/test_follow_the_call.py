@@ -14,6 +14,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
+from custom_components.bticino_intercom.button import BticinoOpenEntranceButton
 from custom_components.bticino_intercom.const import DOMAIN
 
 from .conftest import DOORLOCK_ID, EXTERNAL_UNIT_2_ID, EXTERNAL_UNIT_ID
@@ -529,3 +530,39 @@ async def test_a_call_without_a_session(home, ws_incoming_call, ws_missed_call):
     await home.tap("Open")
     home.account.async_open_entrance.assert_awaited_once()
     assert _on_screen(home) == []
+
+
+@pytest.mark.parametrize(
+    ("module_id", "then", "text"),
+    [
+        (EXTERNAL_UNIT_ID, "ws_missed_call", "You missed a call at the door"),
+        (EXTERNAL_UNIT_ID, "ws_accepted_call", "Somebody answered the door"),
+        (UNKNOWN_UNIT_ID, "ws_missed_call", "You missed a call at the door"),
+        (UNKNOWN_UNIT_ID, "ws_accepted_call", "Somebody answered the door"),
+    ],
+)
+async def test_a_status_that_does_not_name_its_call(home, ws_rtc_offer, request, module_id, then, text):
+    """With one call open there is no doubt which one it is about."""
+    await home.start()
+    await home.push(ws_rtc_offer, module_id)
+    status = deepcopy(request.getfixturevalue(then))
+    status["extra_params"].pop("session_id", None)
+    await home.push(status)
+    await home.later(4)
+    assert home.shown()[-1].startswith(text)
+
+
+async def test_an_old_notification_without_the_help_of_the_button(hass, home, ws_rtc_offer, ws_rtc_terminate):
+    """The button of 2.0.5 does not say which call it is for, but the call sensor does."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="gate")
+    await home.push(ws_rtc_terminate, session_id="gate")
+    await home.later(20)
+    with patch.object(BticinoOpenEntranceButton, "extra_state_attributes", None):
+        await home.push(ws_rtc_offer, session_id="inner door")
+        assert "calling_session_id" not in hass.states.get(home.button).attributes
+        await home.tap("Open", index=0)
+        home.account.async_open_entrance.assert_not_awaited()
+        assert home.shown()[-1] == "The door did not open"
+        await home.tap("Open", index=-2)
+        home.account.async_open_entrance.assert_awaited_once()

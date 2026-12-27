@@ -960,7 +960,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         }
         self.hass.bus.async_fire(
             logbook_event,
-            {"name": f"{text} ({device_name})", "module_id": device_id, "session_id": session_id},
+            {
+                "name": f"{text} ({device_name})",
+                "module_id": device_id,
+                "session_id": session_id or (call or {}).get("session_id"),
+            },
         )
         return True
 
