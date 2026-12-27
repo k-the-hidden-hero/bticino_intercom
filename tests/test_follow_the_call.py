@@ -93,6 +93,7 @@ async def home(hass, mock_setup_entry, mock_account, mock_signaling_client, tmp_
         yield SimpleNamespace(
             account=mock_account,
             button=button,
+            coordinator=coordinator,
             lock=entity("lock", DOORLOCK_ID),
             photo=photo,
             phones=phones,
@@ -350,7 +351,8 @@ async def test_ringing_again_starts_over(home, ws_rtc_offer):
     await home.push(ws_rtc_offer)
     await home.push(ws_rtc_offer, session_id="again")
     await home.later(3)
-    assert home.shown() == [RING, RING]
+    assert sorted(home.shown()) == [RING, RING, "cleared alert_once"]
+    assert _on_screen(home) == [RING]
 
 
 async def test_taps_on_other_notifications_do_nothing(hass, home, ws_rtc_offer):
@@ -360,3 +362,170 @@ async def test_taps_on_other_notifications_do_nothing(hass, home, ws_rtc_offer):
     hass.bus.async_fire("mobile_app_notification_action", {})
     await home.settle()
     assert home.shown() == [RING]
+
+
+@pytest.mark.parametrize(("session", "text"), [("mine", "You missed a call at the door"), ("another", "cleared")])
+async def test_only_its_own_missed_call_counts(home, ws_rtc_offer, ws_rtc_terminate, ws_missed_call, session, text):
+    """Two calls can end together, and only one of them was missed."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="mine")
+    await home.push(ws_rtc_terminate, session_id="mine")
+    await home.push(ws_missed_call, session_id=session)
+    await home.later(4)
+    assert home.shown()[-1].startswith(text)
+
+
+@pytest.mark.parametrize(("session", "text"), [("mine", "Somebody answered the door"), ("another", "Somebody is at")])
+async def test_only_its_own_answer_counts(home, ws_rtc_offer, ws_accepted_call, session, text):
+    """An entrance that is not among the devices has only this event to tell it."""
+    await home.start()
+    await home.push(ws_rtc_offer, UNKNOWN_UNIT_ID, "mine")
+    await home.push(ws_accepted_call, session_id=session)
+    await home.later(4)
+    assert home.shown()[-1].startswith(text)
+
+
+@pytest.mark.parametrize("module_id", [EXTERNAL_UNIT_2_ID, UNKNOWN_UNIT_ID])
+async def test_an_old_notification_does_not_open_another_entrance(home, ws_rtc_offer, ws_rtc_terminate, module_id):
+    """The button opens whoever rings now, and the tap was meant for the one before."""
+    await home.start()
+    await home.push(ws_rtc_offer)
+    await home.push(ws_rtc_terminate)
+    await home.later(20)
+    await home.push(ws_rtc_offer, module_id, "another")
+    await home.tap("Open", index=0)
+    home.account.async_open_entrance.assert_not_awaited()
+    assert home.shown()[-1] == "The door did not open"
+    await home.tap("Open", index=-2)  # the notification of the entrance that rings
+    home.account.async_open_entrance.assert_awaited_once()
+
+
+async def test_a_ring_that_names_no_entrance_can_be_opened(home, ws_rtc_offer):
+    """With several entrances an offer without a unit counts under the bridge."""
+    await home.start()
+    offer = deepcopy(ws_rtc_offer)
+    del offer["extra_params"]["data"]["session_description"]["module_id"]
+    await home.push(offer)
+    await home.tap("Open")
+    home.account.async_open_entrance.assert_awaited_once()
+
+
+def _slow(hass, home) -> asyncio.Event:
+    """Make the first phone take its time for whatever is not a clear."""
+    arrived = asyncio.Event()
+
+    async def _slow_phone(call):
+        if call.data["message"] != "clear_notification":
+            await arrived.wait()
+        home.pushes["Anna's Pixel"].append(dict(call.data))
+
+    hass.services.async_register("notify", "mobile_app_anna_s_pixel", _slow_phone)
+    return arrived
+
+
+def _on_screen(home, name="Anna's Pixel") -> list[str]:
+    """What is left on the phone: a push replaces the one with the same tag."""
+    screen = {}
+    for sent in home.pushes[name]:
+        screen.pop(sent["data"]["tag"], None)
+        if sent["message"] != "clear_notification":
+            screen[sent["data"]["tag"]] = sent["message"]
+    return list(screen.values())
+
+
+@pytest.mark.parametrize("ends", [["ws_rtc_terminate"], ["ws_rtc_terminate", "ws_missed_call"]])
+async def test_a_call_that_is_over_leaves_the_next_ring_alone(home, ws_rtc_offer, request, ends):
+    """Whoever gets no answer rings again at once, at the same entrance."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="first")
+    await home.push(request.getfixturevalue(ends[0]), session_id="first")
+    await home.push(ws_rtc_offer, session_id="second")
+    for end in ends[1:]:
+        await home.push(request.getfixturevalue(end), session_id="first")
+    await home.later(5)
+    assert RING in _on_screen(home)
+    assert len(_on_screen(home)) == len(ends)  # with the missed call, when there was one
+
+
+@pytest.mark.parametrize("module_id", [EXTERNAL_UNIT_2_ID, UNKNOWN_UNIT_ID])
+async def test_another_ring_while_the_photo_is_on_its_way(hass, home, ws_rtc_offer, ws_incoming_call, module_id):
+    """The first entrance still rings."""
+    await home.start()
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+    arrived = _slow(hass, home)
+    home.photo.set()
+    await home.settle()
+    await home.later(1)
+    await home.push(ws_rtc_offer, module_id, "another")
+    arrived.set()
+    await home.settle()
+    await home.later(1)
+    assert RING in _on_screen(home)
+    assert len(_on_screen(home)) == len(_on_screen(home, "iPhone di Marco")) == 2
+
+
+async def test_the_call_ends_while_the_photo_is_on_its_way(hass, home, ws_rtc_offer, ws_incoming_call, ws_rtc_rescind):
+    await home.start()
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+    arrived = _slow(hass, home)
+    home.photo.set()
+    await home.settle()
+    await home.push(ws_rtc_rescind)
+    arrived.set()
+    await home.later(3)
+    assert _on_screen(home) == _on_screen(home, "iPhone di Marco") == ["Somebody answered the door (Citofono Strada)"]
+
+
+async def test_the_photo_comes_while_the_ring_is_on_its_way(hass, home, ws_rtc_offer, ws_incoming_call):
+    await home.start()
+    arrived = _slow(hass, home)
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+    home.photo.set()
+    await home.settle()
+    arrived.set()
+    await home.settle()
+    await home.later(1)
+    assert home.shown() == home.shown("iPhone di Marco") == [RING, f"{RING} image alert_once"]
+
+
+async def test_an_old_notification_does_not_open_for_a_later_call(home, ws_rtc_offer, ws_rtc_terminate):
+    """With one external unit an inner door rings as that unit too (#128)."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="gate")
+    await home.push(ws_rtc_terminate, session_id="gate")
+    await home.later(20)
+    await home.push(ws_rtc_offer, session_id="inner door")
+    await home.tap("Open", index=0)
+    home.account.async_open_entrance.assert_not_awaited()
+    await home.tap("Open", index=-2)
+    home.account.async_open_entrance.assert_awaited_once()
+
+
+async def test_the_next_door_opens_a_moment_after_the_first(home, ws_rtc_offer, ws_rtc_terminate):
+    """A visitor is at the inner door seconds after the gate."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="gate")
+    await home.tap("Open")
+    await home.push(ws_rtc_terminate, session_id="gate")
+    await home.later(8)
+    await home.push(ws_rtc_offer, session_id="inner door")
+    await home.tap("Open")
+    assert home.account.async_open_entrance.await_count == 2
+
+
+async def test_a_call_without_a_session(home, ws_incoming_call, ws_missed_call):
+    """A bridge that sends no offer may not say which call it is about."""
+    await home.start()
+    ring, missed = deepcopy(ws_incoming_call), deepcopy(ws_missed_call)
+    for message in (ring, missed):
+        message["extra_params"].pop("session_id", None)
+    with patch.object(home.coordinator, "_resolve_calling_module", return_value=EXTERNAL_UNIT_ID):
+        await home.push(ring)
+    await home.later(5)
+    assert _on_screen(home) == [RING]
+    await home.tap("Open")
+    home.account.async_open_entrance.assert_awaited_once()
+    assert _on_screen(home) == []

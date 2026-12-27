@@ -57,6 +57,7 @@ async def test_the_door_opens_only_while_somebody_calls(
     assert not _is_available(hass, button)
     await push(ws_rtc_offer)
     assert _is_available(hass, button)
+    assert hass.states.get(button).attributes["calling_session_id"] == ws_rtc_offer["extra_params"]["session_id"]
 
     await _press(hass, button)
     mock_account.async_open_entrance.assert_awaited_once_with(HOME_ID, BRIDGE_MAC, hass.config.time_zone)
@@ -71,6 +72,7 @@ async def test_an_entrance_that_is_no_module_opens_too(
     """An inner door without a camera can call, and is not in the home's topology (#128)."""
     await push(_from_unit(ws_rtc_offer, "not-a-module", "inner-door"))
     assert _is_available(hass, button)
+    assert hass.states.get(button).attributes["calling_session_id"] == "inner-door"
 
 
 async def test_with_two_entrances_in_session_no_door_opens(
