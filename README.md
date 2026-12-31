@@ -73,7 +73,7 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
 
-The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. When the video of the ring has not reached Home Assistant there is nothing to end from here: only Home Assistant stops ringing.
+The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. When the video of the ring has not reached Home Assistant there is nothing to end from here: only Home Assistant stops ringing. Some intercoms (reported on a Classe 300 EOS, and on a Classe 100X with hardware 200) ignore a reject that has no audio connection behind it and keep ringing; with the experimental video relay option on, Home Assistant connects a moment of silent audio first. So far, this has only been tested against a simulated intercom.
 
 ### While the doorbell rings
 

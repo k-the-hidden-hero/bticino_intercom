@@ -33,6 +33,9 @@
           "history_max_events": "Maximale Anzahl gespeicherter Anrufe",
           "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto",
           "video_relay": "Live-Video für Firefox, TV und HomeKit weiterleiten (experimentell)"
+        },
+        "data_description": {
+          "video_relay": "Lehnt einen Klingelruf außerdem mit einem kurzen Moment stummen Tons ab, für Gegensprechanlagen, die nach dem Ablehnen weiterklingeln."
         }
       }
     },
@@ -59,6 +62,9 @@
           "history_max_events": "Maximale Anzahl gespeicherter Anrufe",
           "placeholder_color": "Farbe des Bildes bei Anrufen ohne Foto",
           "video_relay": "Live-Video für Firefox, TV und HomeKit weiterleiten (experimentell)"
+        },
+        "data_description": {
+          "video_relay": "Lehnt einen Klingelruf außerdem mit einem kurzen Moment stummen Tons ab, für Gegensprechanlagen, die nach dem Ablehnen weiterklingeln."
         }
       }
     }

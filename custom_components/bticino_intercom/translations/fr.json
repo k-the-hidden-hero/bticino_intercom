@@ -33,6 +33,9 @@
           "history_max_events": "Nombre maximal d'appels enregistrés",
           "placeholder_color": "Couleur de l'image pour les appels sans photo",
           "video_relay": "Relayer la vidéo en direct pour Firefox, TV et HomeKit (expérimental)"
+        },
+        "data_description": {
+          "video_relay": "Rejette aussi un appel avec un court instant d'audio silencieux, pour les interphones qui continuent de sonner après un rejet."
         }
       }
     },
@@ -59,6 +62,9 @@
           "history_max_events": "Nombre maximal d'appels enregistrés",
           "placeholder_color": "Couleur de l'image pour les appels sans photo",
           "video_relay": "Relayer la vidéo en direct pour Firefox, TV et HomeKit (expérimental)"
+        },
+        "data_description": {
+          "video_relay": "Rejette aussi un appel avec un court instant d'audio silencieux, pour les interphones qui continuent de sonner après un rejet."
         }
       }
     }

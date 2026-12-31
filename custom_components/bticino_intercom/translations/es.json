@@ -33,6 +33,9 @@
           "history_max_events": "Número máximo de llamadas guardadas",
           "placeholder_color": "Color de la imagen para las llamadas sin foto",
           "video_relay": "Retransmitir vídeo en directo para Firefox, TV y HomeKit (experimental)"
+        },
+        "data_description": {
+          "video_relay": "También rechaza una llamada con un momento de audio silencioso, para los videoporteros que siguen sonando tras rechazarla."
         }
       }
     },
@@ -59,6 +62,9 @@
           "history_max_events": "Número máximo de llamadas guardadas",
           "placeholder_color": "Color de la imagen para las llamadas sin foto",
           "video_relay": "Retransmitir vídeo en directo para Firefox, TV y HomeKit (experimental)"
+        },
+        "data_description": {
+          "video_relay": "También rechaza una llamada con un momento de audio silencioso, para los videoporteros que siguen sonando tras rechazarla."
         }
       }
     }
