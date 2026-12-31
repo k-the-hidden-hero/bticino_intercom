@@ -167,7 +167,7 @@ async def test_a_ring_rejected_in_the_official_app_goes_away(home, ws_rtc_offer,
     await home.push(ws_rtc_offer)
     await home.push(ws_rtc_terminate)
     await home.later(4)
-    assert home.shown() == [RING, "cleared alert_once"]
+    assert home.shown() == [RING, "cleared"]
 
 
 async def test_reject_stops_the_ring_and_clears_every_phone(
@@ -246,7 +246,7 @@ async def test_open_uses_the_entrance_that_rings(home, ws_rtc_offer, ws_missed_c
         ("ws_rtc_rescind", "Somebody answered the door alert_once"),
         ("ws_accepted_call", "Somebody answered the door alert_once"),
         ("ws_missed_call", "You missed a call at the door alert_once"),
-        ("ws_rtc_terminate", "cleared alert_once"),
+        ("ws_rtc_terminate", "cleared"),
     ],
 )
 async def test_an_entrance_that_is_not_among_the_devices(home, ws_rtc_offer, request, then, text):
@@ -352,7 +352,7 @@ async def test_ringing_again_starts_over(home, ws_rtc_offer):
     await home.push(ws_rtc_offer)
     await home.push(ws_rtc_offer, session_id="again")
     await home.later(3)
-    assert sorted(home.shown()) == [RING, RING, "cleared alert_once"]
+    assert sorted(home.shown()) == [RING, RING, "cleared"]
     assert _on_screen(home) == [RING]
 
 
@@ -657,3 +657,47 @@ async def test_answering_before_the_photo_arrives_still_shows_answered(home, ws_
     await home.settle()
     await home.later(3)
     assert _on_screen(home) == ["Somebody answered the door (Citofono Strada)"]
+
+
+async def test_notification_fields_for_android_and_ios_lifecycle(
+    home, ws_rtc_offer, ws_incoming_call, ws_rtc_terminate
+):
+    """Ringing auto-expires on Android, quiet updates mute iOS sound, and every clear is high priority and minimal."""
+    await home.start()
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+    ring_data = home.pushes["Anna's Pixel"][0]["data"]
+    assert ring_data["timeout"] == 120
+    home.photo.set()
+    await home.settle()
+    photo_data = home.pushes["Anna's Pixel"][1]["data"]
+    assert photo_data["push"] == {"interruption-level": "passive", "sound": "none"}
+
+    # Clear after terminate (over)
+    await home.push(ws_rtc_terminate)
+    await home.later(4)
+    over_clear = home.pushes["Anna's Pixel"][-1]
+    assert over_clear == {
+        "message": "clear_notification",
+        "data": {"tag": ring_data["tag"], "ttl": 0, "priority": "high"},
+    }
+
+    # Clear on Reject
+    await home.push(ws_rtc_offer, session_id="second")
+    tag_second = home.pushes["Anna's Pixel"][-1]["data"]["tag"]
+    await home.tap("Reject")
+    reject_clear = home.pushes["Anna's Pixel"][-1]
+    assert reject_clear == {
+        "message": "clear_notification",
+        "data": {"tag": tag_second, "ttl": 0, "priority": "high"},
+    }
+
+    # Clear on Open
+    await home.push(ws_rtc_offer, session_id="third")
+    tag_third = home.pushes["Anna's Pixel"][-1]["data"]["tag"]
+    await home.tap("Open")
+    open_clear = home.pushes["Anna's Pixel"][-1]
+    assert open_clear == {
+        "message": "clear_notification",
+        "data": {"tag": tag_third, "ttl": 0, "priority": "high"},
+    }
