@@ -286,6 +286,25 @@ class TestRtcRescind:
         last = coordinator.data[DATA_LAST_EVENT]
         assert last["type"] == EVENT_TYPE_ANSWERED_ELSEWHERE
 
+    async def test_rescind_followed_by_copy_of_offer_does_not_ring(
+        self,
+        coordinator: BticinoIntercomCoordinator,
+        ws_rtc_offer: dict,
+        ws_rtc_rescind: dict,
+    ) -> None:
+        """After FCM cancels a queued offer and delivers its rescind, a later copy of the offer must not ring."""
+        assert await coordinator._process_websocket_event(ws_rtc_rescind) is True
+        assert coordinator.data[DATA_LAST_EVENT]["type"] == EVENT_TYPE_ANSWERED_ELSEWHERE
+
+        call_events = async_capture_events(coordinator.hass, EVENT_CALL)
+        with patch("custom_components.bticino_intercom.coordinator.async_dispatcher_send") as send_signal:
+            assert await coordinator._process_websocket_event(ws_rtc_offer) is False
+        await coordinator.hass.async_block_till_done()
+
+        assert coordinator.active_call is None
+        assert call_events == []
+        send_signal.assert_not_called()
+
 
 # =============================================================================
 # Format B: Status events
