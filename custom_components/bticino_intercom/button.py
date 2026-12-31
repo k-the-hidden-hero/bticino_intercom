@@ -1,5 +1,7 @@
 """Button platform for BTicino Intercom: the key that the app shows on the live video (#57)."""
 
+from typing import Any
+
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -39,6 +41,11 @@ class BticinoOpenEntranceButton(BticinoEntity, ButtonEntity):
     def available(self) -> bool:
         """Return True while one entrance is in session: with two, the wrong door could open."""
         return super().available and len(self.coordinator.units_in_session) == 1
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return whose door it opens: an old notification may be about another call."""
+        return {"calling_session_id": self.coordinator.calling_session_id}
 
     async def async_press(self) -> None:
         """Open the door."""

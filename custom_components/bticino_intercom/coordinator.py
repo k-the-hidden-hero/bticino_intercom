@@ -204,6 +204,16 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """
         return self._live_views | {call["module_id"] or call["device_id"] for call in self._active_calls.values()}
 
+    @property
+    def calling_session_id(self) -> str | None:
+        """Return the one call that is open, or None when there are more.
+
+        The unit does not tell calls apart: with a single external unit, an
+        entrance that the cloud does not list calls as that unit too.
+        """
+        sessions = [call.get("session_id") for call in self._active_calls.values()]
+        return sessions[0] if len(sessions) == 1 else None
+
     @callback
     def async_set_live_view(self, module_id: str, is_open: bool) -> None:
         """Record that a unit's live view opened or closed."""
@@ -948,7 +958,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             "session_id": session_id,
             "event_id": extra_params.get("event_id"),
         }
-        self.hass.bus.async_fire(logbook_event, {"name": f"{text} ({device_name})", "module_id": device_id})
+        self.hass.bus.async_fire(
+            logbook_event,
+            {
+                "name": f"{text} ({device_name})",
+                "module_id": device_id,
+                "session_id": session_id or (call or {}).get("session_id"),
+            },
+        )
         return True
 
     def _process_incoming_call(
