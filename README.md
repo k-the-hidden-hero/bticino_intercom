@@ -45,7 +45,7 @@ Communicates with the BTicino/Netatmo cloud API via the [pybticino](https://gith
 | **Camera** | WebRTC live video streaming and event snapshots. One entity per external unit. |
 | **Event** | Doorbell ring detection (`EventDeviceClass.DOORBELL`). Fires on incoming calls. |
 | **Lock** | Control door locks (BNDL modules). Open/close with optimistic state and automatic relock timer. |
-| **Button — Open calling entrance** | Opens the door of the external unit that rings, is in a call or shows its live view in Home Assistant, like the key on the live video of the app. It is unavailable the rest of the time, when the intercom would open nothing, and while two units are in session, because the wrong door could open. For the installations where no **Lock** opens the street door. |
+| **Button — Open calling entrance** | Opens the door of the external unit that rings, is in a call or shows its live view in Home Assistant, like the key on the live video of the app. It is unavailable the rest of the time, when the intercom would open nothing, and while two units are in session, because the wrong door could open. Its `calling_session_id` attribute says which call it is for. For the installations where no **Lock** opens the street door. |
 | **Binary Sensor** | On while an external unit (BNEU) rings: until somebody answers or rejects the call, 30 seconds at most. |
 | **Sensor — Last Event** | What happened in the last call (incoming, accepted, missed, answered elsewhere, terminated), with timestamp and snapshot URLs. |
 | **Sensor — Last Call Timestamp** | Timestamp sensor for the most recent completed call. |
@@ -64,7 +64,8 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 - `bticino_intercom_incoming_call`: someone rang the doorbell
 - `bticino_intercom_answered_elsewhere`: the call was answered on another device
-- `bticino_intercom_missed_call`: nobody answered
+- `bticino_intercom_accepted_call`: somebody answered. It carries the call's `session_id`
+- `bticino_intercom_missed_call`: nobody answered. It carries the call's `session_id`
 - `bticino_intercom_terminated`: the call ended
 - `bticino_intercom_call`: the steps of a call, in `type`. All of them carry the call's `session_id`
   - `ring`: somebody rings. It comes once per call, with the camera entity, usually before the visitor's photo
@@ -93,6 +94,7 @@ Ready-to-use blueprints for common intercom automations. Click a button to impor
 | Blueprint | Description | Import |
 |---|---|---|
 | **Incoming Call Notification** | Rings the phone like a call, with "Answer" (opens your dashboard, where the [BTicino card](https://github.com/k-the-hidden-hero/bticino_ha_extras) answers) and "Reject" | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fbticino_incoming_call.yaml) |
+| **Notification that Follows the Call** | One notification on all your phones, from the ring to the end: it gets the photo, turns into "answered" or "missed call", and goes away after a reject. "Open" can use the **Open calling entrance** button, for the doors that have no lock of their own | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fbticino_follow_the_call.yaml) |
 | **Actionable Doorbell Notification** | Snapshot preview + up to 3 unlock buttons. Rings even on silent (alarm stream). | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fdoorbell_actionable_notification.yaml) |
 | **Doorbell Notification** | Mobile notification with snapshot and "Open Door" / "Dismiss" buttons | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fdoorbell_notification.yaml) |
 | **Auto-Open on Schedule** | Automatically open the door during a time window (e.g., for deliveries). Test rings don't open it | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fk-the-hidden-hero%2Fbticino_intercom%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fdoorbell_auto_open.yaml) |
@@ -368,13 +370,13 @@ intercoms:
 | Chrome / Chromium (Desktop) | Supported | Full video + audio |
 | Chrome (Android) | Supported | Full video + audio |
 | Edge (Chromium) | Supported | Full video + audio |
-| Safari / iOS (any browser) | Not supported | All iOS browsers use WebKit. The BTicino device firmware uses Chrome-specific RTP payload types — see [Firefox investigation](docs/firefox-webrtc-investigation.md) |
+| Safari / iOS (any browser) | Depends on the intercom | Not working on a Classe 100X. See the iOS app below for a Classe 300 EOS |
 | Firefox | Not supported | The device sends Chrome's RTP payload types whatever the browser asks for |
 | HA Companion (Android) | Supported | Uses system WebView (Chromium) |
-| HA Companion (iOS) | Not supported | Uses WebKit (same limitation as Safari) |
+| HA Companion (iOS) | Works on a Classe 300 EOS | Two owners answered rings from the BTicino card, with video and with sound in both directions ([#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72)). Nobody has reported it on the other models yet |
 
 > [!NOTE]
-> The browser limitation is caused by the BTicino device firmware (BNC1), which hardcodes Chrome/libwebrtc RTP payload type numbers in its media engine regardless of SDP negotiation. This cannot be fixed from the integration side. The official Netatmo app works on iOS because it bundles the same `libwebrtc` engine as Chrome, not because it does any special handling.
+> The browser limitation comes from the firmware of the intercom: a Classe 100X (`BNC1`) sends its sound with Chrome's RTP payload type, whatever the browser asked for. The [Firefox investigation](docs/firefox-webrtc-investigation.md) has the details. The official app works on iOS because it brings the same `libwebrtc` engine as Chrome.
 
 ### Reporting issues
 

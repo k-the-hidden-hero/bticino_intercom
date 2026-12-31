@@ -58,6 +58,9 @@ TAKEN_SESSIONS_REMEMBERED = 16
 # Some bridges never say that a call answered on a phone is over. None of the
 # calls in our logs lasted this long.
 ANSWERED_ELSEWHERE_SECONDS = 300
+# Below this, leave timestamps untouched; once ahead, move the correction only
+# when a new reading proves it is off by more than this.
+CLOCK_LEAD_TOLERANCE = 30
 
 # The bridge's module id is its MAC address. A Netatmo camera or sensor in the
 # same home (NACamera, NOC, NDB, NSD...) has a MAC id too, and the topology may
@@ -101,6 +104,24 @@ def _find_picture(steps: list[dict[str, Any]], session_id: str, kind: str) -> st
         if url := picture.get("url"):
             return url
     return None
+
+
+def _is_number(value: Any) -> bool:
+    """Return True for int or float timestamps, excluding bool."""
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _shift_event(event: dict[str, Any], offset: int) -> dict[str, Any]:
+    """Return a copy of a polled event with its device timestamps shifted back."""
+    shifted = dict(event)
+    if _is_number(shifted.get("time")):
+        shifted["time"] = shifted["time"] - offset
+    if isinstance(subevents := shifted.get("subevents"), list):
+        shifted["subevents"] = [
+            {**step, "time": step["time"] - offset} if isinstance(step, dict) and _is_number(step.get("time")) else step
+            for step in subevents
+        ]
+    return shifted
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -174,6 +195,9 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         # reject waiting on the device can hang up promptly.
         self._accepted_call_events: dict[str, asyncio.Event] = {}
         self._call_ended_events: dict[str, asyncio.Event] = {}
+        # How many seconds the bridge's clock runs ahead of the server (0 when on time).
+        self._clock_lead = 0
+        self._bridge_clock: tuple[int | float | None, int | float | None] = (None, None)
         # Populated by __init__.py after entry setup.
         self.history: EventHistoryStore | None = None
 
@@ -207,6 +231,16 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         where it comes from counts under the bridge.
         """
         return self._live_views | {call["module_id"] or call["device_id"] for call in self._active_calls.values()}
+
+    @property
+    def calling_session_id(self) -> str | None:
+        """Return the one call that is open, or None when there are more.
+
+        The unit does not tell calls apart: with a single external unit, an
+        entrance that the cloud does not list calls as that unit too.
+        """
+        sessions = [call.get("session_id") for call in self._active_calls.values()]
+        return sessions[0] if len(sessions) == 1 and len(self.units_in_session) == 1 else None
 
     @callback
     def async_set_live_view(self, module_id: str, is_open: bool) -> None:
@@ -335,6 +369,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                     self.turn_servers = turn_servers
                     self._turn_servers_due = False
 
+            self._update_clock_lead(status)
+
             # Update modules with status data
             for module_status_update in (status or {}).get("body", {}).get("home", {}).get("modules", []):
                 module_id = module_status_update.get("id")
@@ -357,7 +393,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
 
             events_history_data = self.data.get("events_history", {})
             if events is not None:
-                polled_events = events.get("body", {}).get("home", {}).get("events", [])
+                polled_events = self._adjust_event_times(events.get("body", {}).get("home", {}).get("events", []))
                 events_history_data = {self.home_id: polled_events}
                 if self.history is not None and (self._backfill_task is None or self._backfill_task.done()):
                     # Not awaited: it may have many pictures to download.
@@ -426,6 +462,40 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             _LOGGER.info("Reloading to add the entities of %s", ", ".join(sorted(new_modules)))
             self._known_modules |= new_modules
             self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+
+    def _update_clock_lead(self, status: dict[str, Any] | None) -> None:
+        """Track how far ahead of the server the bridge's clock is.
+
+        Only a bridge timestamp ahead of ``time_server`` proves a fast clock;
+        one in the past may only mean it has not reported recently.
+        """
+        if not status:
+            return
+        time_server = status.get("time_server")
+        modules = status.get("body", {}).get("home", {}).get("modules", [])
+        bridge = next((m for m in modules if isinstance(m, dict) and m.get("id") == self._main_device_id), None)
+        bridge_ts = bridge.get("timestamp") if bridge else None
+        if not (_is_number(time_server) and _is_number(bridge_ts)):
+            return
+
+        lead = round(bridge_ts - time_server)
+        last_ts, last_server = self._bridge_clock
+        self._bridge_clock = (bridge_ts, time_server)
+        if bridge_ts == last_ts:
+            return  # The same reading as before, only older.
+        set_back = (
+            last_ts is not None
+            and last_server is not None
+            and (bridge_ts < last_ts or bridge_ts - last_server < self._clock_lead - CLOCK_LEAD_TOLERANCE)
+        )
+        if set_back or lead > self._clock_lead + CLOCK_LEAD_TOLERANCE:
+            self._clock_lead = lead if lead > CLOCK_LEAD_TOLERANCE else 0
+
+    def _adjust_event_times(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Subtract the bridge's clock lead from polled event times."""
+        if not self._clock_lead:
+            return events
+        return [_shift_event(event, self._clock_lead) for event in events]
 
     async def _async_read[T](self, what: str, request: Awaitable[T]) -> T | None:
         """Return the cloud's answer, or None when it failed to give one."""
@@ -972,7 +1042,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             "session_id": session_id,
             "event_id": extra_params.get("event_id"),
         }
-        self.hass.bus.async_fire(logbook_event, {"name": f"{text} ({device_name})", "module_id": device_id})
+        self.hass.bus.async_fire(
+            logbook_event,
+            {
+                "name": f"{text} ({device_name})",
+                "module_id": device_id,
+                "session_id": session_id or (call or {}).get("session_id"),
+            },
+        )
         return True
 
     def _process_incoming_call(

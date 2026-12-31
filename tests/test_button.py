@@ -57,6 +57,7 @@ async def test_the_door_opens_only_while_somebody_calls(
     assert not _is_available(hass, button)
     await push(ws_rtc_offer)
     assert _is_available(hass, button)
+    assert hass.states.get(button).attributes["calling_session_id"] == ws_rtc_offer["extra_params"]["session_id"]
 
     await _press(hass, button)
     mock_account.async_open_entrance.assert_awaited_once_with(HOME_ID, BRIDGE_MAC, hass.config.time_zone)
@@ -71,6 +72,7 @@ async def test_an_entrance_that_is_no_module_opens_too(
     """An inner door without a camera can call, and is not in the home's topology (#128)."""
     await push(_from_unit(ws_rtc_offer, "not-a-module", "inner-door"))
     assert _is_available(hass, button)
+    assert hass.states.get(button).attributes["calling_session_id"] == "inner-door"
 
 
 async def test_with_two_entrances_in_session_no_door_opens(
@@ -116,3 +118,17 @@ async def test_a_live_view_is_a_session_too(
     camera.close_webrtc_session("browser-1")
     await hass.async_block_till_done()
     assert not _is_available(hass, button)
+
+
+async def test_calling_session_id_is_none_when_another_unit_shows_live_view(
+    hass: HomeAssistant, button: str, push, mock_setup_entry, ws_rtc_offer: dict
+) -> None:
+    """When a second unit has a live view open, the button cannot open one clear door."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    await push(ws_rtc_offer)
+    assert hass.states.get(button).attributes["calling_session_id"] == ws_rtc_offer["extra_params"]["session_id"]
+
+    coordinator.async_set_live_view(EXTERNAL_UNIT_2_ID, True)
+    await hass.async_block_till_done()
+    assert not _is_available(hass, button)
+    assert coordinator.calling_session_id is None
