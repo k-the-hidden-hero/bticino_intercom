@@ -205,21 +205,22 @@ action:
                             sequence:
                               - action: "{{ repeat.item }}"
                                 continue_on_error: true
-                                data:
-                                  title: "{{ title }}"
-                                  message: >-
-                                    {% if shown.call == 'over' %}clear_notification{% else -%}
-                                    {{ {'ringing': ring_text, 'answered': answered_text, 'missed': missed_text}[shown.call] }}
-                                    {{- ' (' ~ where ~ ')' if where }}{% endif %}
-                                  data: >-
-                                    {% set look = dict({'importance': 'high', 'sticky': true, 'actions': buttons}, **loudness)
-                                       if shown.call == 'ringing' else {'importance': 'low', 'channel': 'bticino_call_status'} %}
-                                    {% set look = look if first else
-                                       dict(look, **{'alert_once': true, 'push': {'interruption-level': 'passive'}}) %}
-                                    {% set look = dict(look, **{'image': '/api/camera_proxy/' ~ camera ~ '?call=' ~ session_id})
-                                       if shown.photo and camera else look %}
-                                    {% set look = dict(look, **{'clickAction': page, 'url': page}) if page else look %}
-                                    {{ dict(look, **{'tag': tag, 'ttl': 0, 'priority': 'high'}) }}
+                                data: >-
+                                  {% if shown.call == 'over' -%}
+                                  {{ {'message': 'clear_notification', 'data': {'tag': tag, 'ttl': 0, 'priority': 'high'}} }}
+                                  {%- else -%}
+                                  {% set look = dict({'importance': 'high', 'sticky': true, 'timeout': 120, 'actions': buttons}, **loudness)
+                                     if shown.call == 'ringing' else {'importance': 'low', 'channel': 'bticino_call_status'} %}
+                                  {% set look = look if first else
+                                     dict(look, **{'alert_once': true, 'push': {'interruption-level': 'passive', 'sound': 'none'}}) %}
+                                  {% set look = dict(look, **{'image': '/api/camera_proxy/' ~ camera ~ '?call=' ~ session_id})
+                                     if shown.photo and camera else look %}
+                                  {% set look = dict(look, **{'clickAction': page, 'url': page}) if page else look %}
+                                  {{ {'title': title,
+                                      'message': {'ringing': ring_text, 'answered': answered_text, 'missed': missed_text}[shown.call]
+                                                 ~ (' (' ~ where ~ ')' if where else ''),
+                                      'data': dict(look, **{'tag': tag, 'ttl': 0, 'priority': 'high'})} }}
+                                  {%- endif %}
                         - variables:
                             sent: true
                     - alias: "Listen until there is something new to show"
@@ -236,14 +237,14 @@ action:
                                 event_type: bticino_intercom_call
                                 event_data:
                                   type: snapshot
-                                  session_id: "{{ session_id }}"
+                                  session_id: "{{ session_id or none }}"
                                   stored: true
                                 id: photo
                               - platform: event
                                 event_type: bticino_intercom_call
                                 event_data:
                                   type: end
-                                  session_id: "{{ session_id }}"
+                                  session_id: "{{ session_id or none }}"
                                 id: end
                               # Off without an end: somebody is talking to the visitor
                               - platform: template
@@ -290,7 +291,8 @@ action:
                               call: >-
                                 {% if step == 'tapped' %}{{ 'done' if sent else 'over' }}
                                 {%- elif whose == 'other' or reason == 'terminate' %}ringing
-                                {%- elif reason == 'rescind' or (step == 'answered' and not terminated) %}answered
+                                {%- elif reason == 'rescind' or (step == 'answered' and not terminated)
+                                   or (step == 'nothing' and quiet and not terminated and is_state(sensor, 'off')) %}answered
                                 {%- elif reason in ['missed', 'timeout']
                                    or (step == 'missed' and (whose == 'ours' or terminated or not is_state(sensor, 'on'))) %}missed
                                 {%- elif step == 'end'
@@ -312,6 +314,8 @@ action:
                     message: clear_notification
                     data:
                       tag: "{{ tag }}"
+                      ttl: 0
+                      priority: high
           - action: bticino_intercom.reject_call
             data:
               session_id: "{{ session_id }}"
@@ -322,17 +326,17 @@ action:
         condition: template
         value_template: >-
           {% set pressed = as_timestamp(states(door) if door.startswith('button.') else state_attr(door, 'last_unlocked'), 0) %}
-          {{ tap[-1] == 'RETRY'
+          {{ (tap[-1] == 'RETRY' and door.startswith('button.'))
              or not (is_state(door, 'unlocked') or (pressed >= tap[1] | int and now().timestamp() - pressed < 15)) }}
       - variables:
           opened: false
           # The call whose door the button would open. Up to 2.0.5 the button does
-          # not say it, but the call sensors do for as long as it rings.
+          # not say it, so only a ringing call sensor can confirm the session.
           calling: >-
-            {% if not session_id or not door.startswith('button.') or states[door] is none %}{{ session_id }}
+            {% if not door.startswith('button.') or states[door] is none %}{{ session_id }}
             {%- elif 'calling_session_id' in states[door].attributes %}{{ state_attr(door, 'calling_session_id') or '' }}
             {%- else %}{{ device_entities(device_id(door) or '') | map('state_attr', 'ringing') | select
-                          | map(attribute='session_id', default='') | select | first | default(session_id) }}{% endif %}
+                          | map(attribute='session_id', default='') | select | first | default('') }}{% endif %}
           # An old notification must not open the door, nor the door of whoever
           # calls now. Home Assistant skips an unavailable door without an error.
           can_open: >-
@@ -354,11 +358,14 @@ action:
           sequence:
             - action: "{{ repeat.item }}"
               continue_on_error: true
-              data:
-                title: "{{ title }}"
-                message: "{{ 'clear_notification' if opened else not_opened_text }}"
-                data: >-
-                  {{ {'tag': tag} if opened else dict(
-                       {'tag': tag, 'ttl': 0, 'priority': 'high', 'importance': 'high',
-                        'actions': [{'action': ours ~ call_id ~ '_' ~ (now().timestamp() | int) ~ '_' ~ session_id ~ '_RETRY',
-                                     'title': retry_label}]}, **loudness) }}
+              data: >-
+                {% if opened -%}
+                {{ {'message': 'clear_notification', 'data': {'tag': tag, 'ttl': 0, 'priority': 'high'}} }}
+                {%- else -%}
+                {% set can_retry = now().timestamp() - tap[1] | int < 300
+                   and (not door.startswith('button.') or (not is_state(door, 'unavailable') and calling == session_id)) %}
+                {% set look = dict({'tag': tag, 'ttl': 0, 'priority': 'high', 'importance': 'high'}, **loudness) %}
+                {% set look = dict(look, **{'actions': [{'action': ours ~ call_id ~ '_' ~ tap[1] ~ '_' ~ session_id ~ '_RETRY',
+                                                         'title': retry_label}]}) if can_retry else look %}
+                {{ {'title': title, 'message': not_opened_text, 'data': look} }}
+                {%- endif %}
