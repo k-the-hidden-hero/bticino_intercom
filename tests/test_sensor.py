@@ -375,3 +375,33 @@ async def test_the_last_boot_stays_put_between_reboots(
     freezer.tick(timedelta(hours=2))
     assert await _read(3600 + 5 * 60) == first  # The cloud repeats an old reading
     assert await _read(60) != first  # Rebooted a minute ago
+
+
+async def test_a_second_reboot_within_tolerance_moves_last_boot(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry, freezer: FrozenDateTimeFactory
+) -> None:
+    """An uptime that went down is always a reboot, even within BOOT_TIME_TOLERANCE of the previous boot."""
+
+    async def _read(uptime: int) -> str:
+        modules = _get_coordinator(hass, mock_setup_entry).data["modules"]
+        bridge = {**modules[BRIDGE_MAC], "uptime": uptime}
+        await _show(hass, mock_setup_entry, modules={**modules, BRIDGE_MAC: bridge})
+        return _state(hass, "last_boot").state
+
+    # First reboot, polled 110 s later (e.g. 17:48:15 for a 17:46:25 boot).
+    freezer.tick(timedelta(minutes=20))
+    first_boot = await _read(110)
+
+    # Cloud repeats the same reading 3 minutes later: not a reboot.
+    freezer.tick(timedelta(minutes=3))
+    assert await _read(110) == first_boot
+
+    # Second reboot ~6 minutes after the first (within the 10-minute tolerance):
+    # poll 2 minutes later (17:53:15) reports uptime 48 < 110.
+    freezer.tick(timedelta(minutes=2))
+    second_boot = await _read(48)
+    assert second_boot == (datetime.fromisoformat(first_boot) + timedelta(minutes=6, seconds=2)).isoformat()
+
+    # Cloud repeats uptime 48 later: stays at second_boot.
+    freezer.tick(timedelta(minutes=20))
+    assert await _read(48) == second_boot
