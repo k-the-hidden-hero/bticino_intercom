@@ -137,6 +137,10 @@ instead of AlexxIT's WebRTC integration.
 
 ### However: iOS still unsupported for live video
 
+> **Update, December 2026:** on a Classe 300 EOS (`BNCX`, firmware 4.00.18) two owners answered rings
+> from the iOS Companion app with the BTicino card, with video and with sound in both directions (#72).
+> What follows was found on a `BNC1`.
+
 Even with the correct card, iOS/Safari cannot render live video because of
 the same firmware PT mismatch. All browsers on iOS use WebKit (Apple
 requirement), and the device sends RTP with Chrome-hardcoded payload types
@@ -169,7 +173,7 @@ confirmed:
 | Firefox | No | No | PT mismatch: device sends PT=111/109, Firefox expects different |
 | Safari (macOS) | No | No | PT mismatch at RTP level (same as Firefox) |
 | Any browser on iOS | No | No | All use WebKit (Apple requirement) |
-| HA Companion (iOS) | No | No | Uses WebKit |
+| HA Companion (iOS) | No | No | Uses WebKit. Works on a Classe 300 EOS (#72) |
 
 ## Recommendations
 

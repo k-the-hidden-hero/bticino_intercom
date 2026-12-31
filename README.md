@@ -360,13 +360,13 @@ intercoms:
 | Chrome / Chromium (Desktop) | Supported | Full video + audio |
 | Chrome (Android) | Supported | Full video + audio |
 | Edge (Chromium) | Supported | Full video + audio |
-| Safari / iOS (any browser) | Not supported | All iOS browsers use WebKit. The BTicino device firmware uses Chrome-specific RTP payload types — see [Firefox investigation](docs/firefox-webrtc-investigation.md) |
+| Safari / iOS (any browser) | Depends on the intercom | Not working on a Classe 100X. See the iOS app below for a Classe 300 EOS |
 | Firefox | Not supported | The device sends Chrome's RTP payload types whatever the browser asks for |
 | HA Companion (Android) | Supported | Uses system WebView (Chromium) |
-| HA Companion (iOS) | Not supported | Uses WebKit (same limitation as Safari) |
+| HA Companion (iOS) | Works on a Classe 300 EOS | Two owners answered rings from the BTicino card, with video and with sound in both directions ([#72](https://github.com/k-the-hidden-hero/bticino_intercom/issues/72)). Nobody has reported it on the other models yet |
 
 > [!NOTE]
-> The browser limitation is caused by the BTicino device firmware (BNC1), which hardcodes Chrome/libwebrtc RTP payload type numbers in its media engine regardless of SDP negotiation. This cannot be fixed from the integration side. The official Netatmo app works on iOS because it bundles the same `libwebrtc` engine as Chrome, not because it does any special handling.
+> The browser limitation comes from the firmware of the intercom: a Classe 100X (`BNC1`) sends its sound with Chrome's RTP payload type, whatever the browser asked for. The [Firefox investigation](docs/firefox-webrtc-investigation.md) has the details. The official app works on iOS because it brings the same `libwebrtc` engine as Chrome.
 
 ### Reporting issues
 
