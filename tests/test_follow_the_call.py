@@ -629,3 +629,31 @@ async def test_on_205_an_old_notification_does_not_open_during_live_view_or_sens
         await home.push(ws_rtc_offer, UNKNOWN_UNIT_ID, "inner-door")
         await home.tap("Open", index=0)
         home.account.async_open_entrance.assert_not_awaited()
+
+
+async def test_a_sessionless_call_gets_its_photo_and_times_out_as_missed(home, ws_incoming_call):
+    """Events for a call without a session carry session_id=None, not an empty string."""
+    await home.start()
+    ring = deepcopy(ws_incoming_call)
+    ring["extra_params"].pop("session_id", None)
+    with patch.object(home.coordinator, "_resolve_calling_module", return_value=EXTERNAL_UNIT_ID):
+        await home.push(ring)
+    home.photo.set()
+    await home.settle()
+    assert home.shown() == [RING, f"{RING} image alert_once"]
+    await home.later(31)
+    assert home.shown()[-1] == "You missed a call at the door (Citofono Strada) image alert_once"
+
+
+async def test_answering_before_the_photo_arrives_still_shows_answered(home, ws_rtc_offer, ws_incoming_call):
+    """A photo arriving during the 2-second sensor-off window must not turn answered into cleared."""
+    await home.start()
+    await home.push(ws_rtc_offer)
+    await home.push(ws_incoming_call)
+    home.coordinator.mark_call_answered(ws_rtc_offer["extra_params"]["session_id"])
+    await home.settle()
+    await home.later(1)
+    home.photo.set()
+    await home.settle()
+    await home.later(3)
+    assert _on_screen(home) == ["Somebody answered the door (Citofono Strada)"]

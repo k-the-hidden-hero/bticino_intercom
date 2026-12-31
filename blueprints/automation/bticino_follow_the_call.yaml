@@ -236,14 +236,14 @@ action:
                                 event_type: bticino_intercom_call
                                 event_data:
                                   type: snapshot
-                                  session_id: "{{ session_id }}"
+                                  session_id: "{{ session_id or none }}"
                                   stored: true
                                 id: photo
                               - platform: event
                                 event_type: bticino_intercom_call
                                 event_data:
                                   type: end
-                                  session_id: "{{ session_id }}"
+                                  session_id: "{{ session_id or none }}"
                                 id: end
                               # Off without an end: somebody is talking to the visitor
                               - platform: template
@@ -290,7 +290,8 @@ action:
                               call: >-
                                 {% if step == 'tapped' %}{{ 'done' if sent else 'over' }}
                                 {%- elif whose == 'other' or reason == 'terminate' %}ringing
-                                {%- elif reason == 'rescind' or (step == 'answered' and not terminated) %}answered
+                                {%- elif reason == 'rescind' or (step == 'answered' and not terminated)
+                                   or (step == 'nothing' and quiet and not terminated and is_state(sensor, 'off')) %}answered
                                 {%- elif reason in ['missed', 'timeout']
                                    or (step == 'missed' and (whose == 'ours' or terminated or not is_state(sensor, 'on'))) %}missed
                                 {%- elif step == 'end'
