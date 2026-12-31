@@ -23,7 +23,7 @@ SECRETS = {
     "room name": "Studio Dott. Bianchi",
     "latitude": "45.4642",
     "longitude": "9.1899",
-    "altitude": "122",
+    "altitude": "122.25",
     "country": "Italia",
     "home id": HOME_ID,
     "bridge id": BRIDGE_MAC,
@@ -63,7 +63,7 @@ async def diagnostics(hass: HomeAssistant, mock_setup_entry: MockConfigEntry) ->
             HOME_ID: {
                 "id": HOME_ID,
                 "name": "Casa Rossi",
-                "altitude": 122,
+                "altitude": 122.25,
                 "coordinates": [9.1899, 45.4642],
                 "country": "Italia",
                 "rooms": [{"id": 3735928559, "name": "Studio Dott. Bianchi", "module_ids": [EXTERNAL_UNIT_ID]}],
