@@ -63,6 +63,9 @@ REOPEN_BLOCK = timedelta(seconds=3)
 # the bell rings waits this long, then is told that there is none.
 PHOTO_WAIT_SECONDS = 2
 
+# Live view offers trim video to H264 to stay under the BNC1 ~8 KB SDP limit.
+DEFAULT_VIDEO_CODECS = frozenset({"H264"})
+
 
 @dataclass
 class _Viewer:
@@ -513,8 +516,20 @@ class BticinoWebRTCCamera(_VisitorCamera):
 
         return "\r\n".join(result)
 
+    @classmethod
+    def _offered_video_codecs(cls, sdp: str) -> frozenset[str]:
+        """Return the upper-case video codec names advertised in active video sections."""
+        _, sections = cls._split_sdp_sections(sdp)
+        return frozenset(
+            match.group(1).upper()
+            for section in sections
+            if section[0].startswith("m=video") and section[0].split()[1] != "0"
+            for line in section[1:]
+            if (match := re.match(r"a=rtpmap:\d+ ([^/]+)/", line)) and match.group(1).upper() != "RTX"
+        )
+
     @staticmethod
-    def _filter_video_codecs(sdp: str, keep: str = "H264") -> str:
+    def _filter_video_codecs(sdp: str, keep: frozenset[str] = DEFAULT_VIDEO_CODECS) -> str:
         """Strip every video codec except `keep` from the outgoing offer.
 
         The BNC1/BNDL firmware drops its cloud connection and reboots when the
@@ -543,10 +558,10 @@ class BticinoWebRTCCamera(_VisitorCamera):
         keep_pts = {
             match.group(1)
             for line in section
-            if (match := re.match(r"a=rtpmap:(\d+) ([^/]+)/", line)) and match.group(2).upper() == keep.upper()
+            if (match := re.match(r"a=rtpmap:(\d+) ([^/]+)/", line)) and match.group(2).upper() in keep
         }
         if not keep_pts:
-            _LOGGER.warning("No %s payload type in offer, leaving SDP untouched", keep)
+            _LOGGER.warning("No %s payload type in offer, leaving SDP untouched", ",".join(sorted(keep)))
             return sdp
 
         header = section[0].split()
@@ -562,7 +577,7 @@ class BticinoWebRTCCamera(_VisitorCamera):
         result = "\r\n".join(lines[:start] + filtered + lines[end:])
         _LOGGER.debug(
             "Filtered video codecs to %s: %d -> %d bytes (%d payload types)",
-            keep,
+            ",".join(sorted(keep)),
             len(sdp),
             len(result),
             len(keep_pts),
@@ -884,14 +899,14 @@ class BticinoWebRTCCamera(_VisitorCamera):
             _LOGGER.warning("Failed to handle WebRTC offer: %s", err, exc_info=not isinstance(err, PyBticinoException))
             self._fail(viewer, "offer_failed", str(err))
 
-    def _prepare_offer(self, offer_sdp: str) -> str:
+    def _prepare_offer(self, offer_sdp: str, video_codecs: frozenset[str] = DEFAULT_VIDEO_CODECS) -> str:
         """Adapt the browser's offer to what the device's firmware needs."""
         # The device only sends real audio when it sees sendrecv + a local SSRC
         # in the offer (like the mobile app).
         offer_sdp = self._inject_audio_ssrc(self._enable_audio_sendrecv(offer_sdp))
         # Keep the offer under the firmware's ~8 KB SDP limit. Above it the
         # device drops off the cloud and reboots instead of answering.
-        offer_sdp = self._filter_video_codecs(offer_sdp)
+        offer_sdp = self._filter_video_codecs(offer_sdp, keep=video_codecs)
         if len(offer_sdp) > 8000:
             _LOGGER.warning(
                 "Offer SDP is %d bytes; the device may drop the connection above ~8 KB",
@@ -983,12 +998,17 @@ class BticinoWebRTCCamera(_VisitorCamera):
         _LOGGER.info("Answering incoming call (session=%s, module=%s)", call_session, self._module_id)
 
         device_sdp, browser_to_device_media = self._align_incoming_sdp(device_offer, offer_sdp)
-        answer_sdp, device_to_browser_media = self._align_incoming_sdp(self._prepare_offer(offer_sdp), device_offer)
+        prepared_offer = self._prepare_offer(
+            offer_sdp, video_codecs=self._offered_video_codecs(device_offer) or DEFAULT_VIDEO_CODECS
+        )
+        answer_sdp, device_to_browser_media = self._align_incoming_sdp(prepared_offer, device_offer)
         device_to_browser_ice = self._incoming_ice_indexes(
             device_offer, device_sdp, {device: browser for browser, device in browser_to_device_media.items()}
         )
+        # BUNDLE in the browser's offer is only a proposal; the negotiated
+        # transports follow the answer returned to the browser (device_sdp).
         browser_to_device_ice = self._incoming_ice_indexes(
-            offer_sdp, answer_sdp, {browser: device for device, browser in device_to_browser_media.items()}
+            device_sdp, answer_sdp, {browser: device for device, browser in device_to_browser_media.items()}
         )
 
         # From here on, closing the viewer ends the session on the device. Also
