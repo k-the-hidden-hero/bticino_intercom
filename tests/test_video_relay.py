@@ -677,8 +677,10 @@ async def test_device_receives_rtcp_receiver_reports_with_growing_sequence(mock_
         v_tr = next(t for t in dpc.getTransceivers() if t.kind == "video")
         a_tr = next(t for t in dpc.getTransceivers() if t.kind == "audio")
         ext = HeaderExtensionsMap()
-        # Send video + audio RTP packets over 2.6 s so at least two RTCP RR intervals fire.
-        for i in range(1, 55):
+        # aiortc sends a report every 0.5 to 1.5 s, at random: go on until each stream has two, 8 s at most.
+        for i in range(1, 161):
+            if all(len(rr_history.get(ssrc, [])) >= 2 for ssrc in (video_ssrc, audio_ssrc)):
+                break
             vp = RtpPacket(
                 payload_type=96,
                 marker=1,
