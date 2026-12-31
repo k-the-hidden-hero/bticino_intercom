@@ -212,7 +212,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         entrance that the cloud does not list calls as that unit too.
         """
         sessions = [call.get("session_id") for call in self._active_calls.values()]
-        return sessions[0] if len(sessions) == 1 else None
+        return sessions[0] if len(sessions) == 1 and len(self.units_in_session) == 1 else None
 
     @callback
     def async_set_live_view(self, module_id: str, is_open: bool) -> None:

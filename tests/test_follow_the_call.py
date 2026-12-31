@@ -566,3 +566,66 @@ async def test_an_old_notification_without_the_help_of_the_button(hass, home, ws
         assert home.shown()[-1] == "The door did not open"
         await home.tap("Open", index=-2)
         home.account.async_open_entrance.assert_awaited_once()
+
+
+async def test_an_old_lock_notification_cannot_be_retried_open(home, ws_rtc_offer):
+    """An expired notification offers no Retry button, and a Retry keeps the original 5-minute window."""
+    await home.start(door=home.lock)
+    home.account.async_set_module_state.side_effect = HomeAssistantError("offline")
+    await home.push(ws_rtc_offer)
+    await home.later(250)
+    await home.tap("Open", index=0)
+    assert home.shown()[-1] == "The door did not open"
+    home.account.async_set_module_state.side_effect = None
+    await home.later(100)  # 350s since the ring: past the 5-minute window
+    await home.tap("Try again")
+    assert home.account.async_set_module_state.await_count == 1
+    assert "actions" not in home.pushes["Anna's Pixel"][-1]["data"]
+
+
+async def test_two_phones_retrying_a_lock_open_it_once(home, ws_rtc_offer):
+    await home.start(door=home.lock)
+    home.account.async_set_module_state.side_effect = HomeAssistantError("offline")
+    await home.push(ws_rtc_offer)
+    await home.tap("Open")
+    assert home.shown()[-1] == "The door did not open"
+    home.account.async_set_module_state.side_effect = None
+    await home.tap("Try again", "Anna's Pixel")
+    await home.later(2)
+    await home.tap("Try again", "iPhone di Marco", index=-2)
+    assert home.account.async_set_module_state.await_count == 2
+
+
+async def test_a_stale_sessionless_notification_does_not_open_a_later_call(
+    home, ws_incoming_call, ws_rtc_offer, ws_rtc_terminate
+):
+    await home.start()
+    ring = deepcopy(ws_incoming_call)
+    ring["extra_params"].pop("session_id", None)
+    with patch.object(home.coordinator, "_resolve_calling_module", return_value=EXTERNAL_UNIT_ID):
+        await home.push(ring)
+    await home.push(ws_rtc_terminate)
+    await home.later(10)
+    await home.push(ws_rtc_offer, EXTERNAL_UNIT_2_ID, "later-call")
+    await home.tap("Open", index=0)
+    home.account.async_open_entrance.assert_not_awaited()
+
+
+async def test_on_205_an_old_notification_does_not_open_during_live_view_or_sensorless_call(
+    hass, home, ws_rtc_offer, ws_rtc_terminate
+):
+    """Without calling_session_id, fail closed when no call sensor confirms the session."""
+    await home.start()
+    await home.push(ws_rtc_offer, session_id="gate")
+    await home.push(ws_rtc_terminate, session_id="gate")
+    await home.later(20)
+    with patch.object(BticinoOpenEntranceButton, "extra_state_attributes", None):
+        home.coordinator.async_set_live_view(EXTERNAL_UNIT_2_ID, True)
+        await home.settle()
+        assert "calling_session_id" not in hass.states.get(home.button).attributes
+        await home.tap("Open", index=0)
+        home.account.async_open_entrance.assert_not_awaited()
+        home.coordinator.async_set_live_view(EXTERNAL_UNIT_2_ID, False)
+        await home.push(ws_rtc_offer, UNKNOWN_UNIT_ID, "inner-door")
+        await home.tap("Open", index=0)
+        home.account.async_open_entrance.assert_not_awaited()

@@ -118,3 +118,17 @@ async def test_a_live_view_is_a_session_too(
     camera.close_webrtc_session("browser-1")
     await hass.async_block_till_done()
     assert not _is_available(hass, button)
+
+
+async def test_calling_session_id_is_none_when_another_unit_shows_live_view(
+    hass: HomeAssistant, button: str, push, mock_setup_entry, ws_rtc_offer: dict
+) -> None:
+    """When a second unit has a live view open, the button cannot open one clear door."""
+    coordinator = hass.data[DOMAIN][mock_setup_entry.entry_id]["coordinator"]
+    await push(ws_rtc_offer)
+    assert hass.states.get(button).attributes["calling_session_id"] == ws_rtc_offer["extra_params"]["session_id"]
+
+    coordinator.async_set_live_view(EXTERNAL_UNIT_2_ID, True)
+    await hass.async_block_till_done()
+    assert not _is_available(hass, button)
+    assert coordinator.calling_session_id is None
