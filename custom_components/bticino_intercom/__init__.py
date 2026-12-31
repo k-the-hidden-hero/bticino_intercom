@@ -46,6 +46,7 @@ from .const import (
     DOMAIN,
     INCOMING_CALL_WAIT_SECONDS,
     OPT_PLACEHOLDER_COLOR,
+    OPT_VIDEO_RELAY,
     PLACEHOLDER_AUTOMATIC,
     PLATFORMS,
     SUBTYPE_EXTERNAL_UNIT,
@@ -71,7 +72,39 @@ ACCOUNT_KEY = "account"
 COORDINATOR_KEY = "coordinator"
 START_LISTENER_REMOVE_KEY = "start_listener_remove"
 HISTORY_KEY = "history"
+RELAY_HUB_KEY = "relay_hub"
 HISTORY_VIEW_FLAG = f"{DOMAIN}_history_view_registered"
+
+
+async def _async_setup_relay_hub(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: BticinoIntercomCoordinator,
+    signaling_client: SignalingClient,
+):
+    """Install aiortc on demand and start the live-view relay when opted in.
+
+    When the experimental option is off, nothing is installed or imported.
+    Any installation, hook-version, or socket error falls back cleanly to the
+    direct WebRTC path without taking the integration down.
+    """
+    if not entry.options.get(OPT_VIDEO_RELAY, False):
+        return None
+    try:
+        from homeassistant.requirements import async_process_requirements
+
+        from .device_stream import AIORTC_REQUIREMENT, assert_aiortc_version
+
+        await async_process_requirements(hass, DOMAIN, [AIORTC_REQUIREMENT], is_built_in=False)
+        await hass.async_add_executor_job(assert_aiortc_version)
+        from .relay import RelayHub
+
+        hub = RelayHub(hass, coordinator, signaling_client)
+        await hub.async_start()
+        return hub
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.warning("Experimental video relay unavailable (%s); using direct WebRTC", err)
+        return None
 
 
 def _next_websocket_retry(
@@ -258,6 +291,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         SIGNALING_CLIENT_KEY: signaling_client,
         ACCOUNT_KEY: account,
         HISTORY_KEY: coordinator.history,
+        RELAY_HUB_KEY: None,
     }
 
     # Register the HTTP view once per HA instance.
@@ -268,11 +302,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Serve the call log as data, for cards that want to show it.
     async_register_websocket_api(hass)
 
-    # Fetch initial data using the coordinator's standard method
+    # Fetch initial data before binding any local RTSP socket so ConfigEntryNotReady
+    # retries never leak sockets.
     await coordinator.async_config_entry_first_refresh()
 
-    # Forward the setup to platforms
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    relay_hub = await _async_setup_relay_hub(hass, entry, coordinator, signaling_client)
+    hass.data[DOMAIN][entry.entry_id][RELAY_HUB_KEY] = relay_hub
+
+    # Forward the setup to platforms; close the relay hub if platform setup fails.
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        if relay_hub is not None:
+            hass.data[DOMAIN][entry.entry_id][RELAY_HUB_KEY] = None
+            await relay_hub.async_shutdown("setup_failed")
+        raise
 
     # Add the update listener
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -365,9 +409,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if entry_id not in entries:
                 raise ServiceValidationError(f"No BTicino intercom is set up as {entry_id}")
             entries = {entry_id: entries[entry_id]}
+        relay_hub = None
         for data in entries.values():
             coord, sig = data[COORDINATOR_KEY], data[SIGNALING_CLIENT_KEY]
             if ringing := coord.ringing_call(call.data.get("session_id")):
+                relay_hub = data.get(RELAY_HUB_KEY)
                 break
         else:
             _LOGGER.debug("reject_call: nobody is ringing")
@@ -386,8 +432,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await sig.ensure_ready()
             if coord.is_taken(session_id) or not coord.is_waiting(session_id):
                 return  # Answered or over meanwhile: this would hang up on somebody.
-            coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
-            await sig.refuse_call(session_id, offer)
+            if relay_hub is None:
+                coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
+                await sig.refuse_call(session_id, offer)
+                return
+            accepted_event = coord.accepted_call_event(session_id)
+            ended_event = coord.call_ended_event(session_id)
+            coord.reject_call(ringing, keep_signaling_session=True)
+            try:
+                await relay_hub.async_reject_call(
+                    session_id,
+                    offer,
+                    module_id=ringing.get("module_id"),
+                    accepted_event=accepted_event,
+                    ended_event=ended_event,
+                )
+            finally:
+                coord.clear_reject_events(session_id)
         except (PyBticinoException, OSError, TimeoutError) as err:
             raise HomeAssistantError(f"The call could not be rejected: {err}") from err
 
@@ -616,10 +677,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Store the removal function for the start listener
     hass.data[DOMAIN][entry.entry_id][START_LISTENER_REMOVE_KEY] = start_listener_remove
 
-    # Cancel WebSocket task on HA shutdown to prevent blocking
+    # Cancel WebSocket task and close relay sessions on HA shutdown
     async def _async_cancel_websocket_on_stop(event: HAEvent) -> None:
-        """Cancel the WebSocket manager task when HA is stopping."""
+        """Cancel the WebSocket manager task and terminate relay sessions on HA stop."""
         entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        if hub := entry_data.pop(RELAY_HUB_KEY, None):
+            await hub.async_shutdown("ha_stop")
         ws_task = entry_data.get(WEBSOCKET_TASK_KEY)
         if ws_task and not ws_task.done():
             _LOGGER.debug("Cancelling WebSocket manager task on HA stop.")
@@ -667,6 +730,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+    if entry_data and (hub := entry_data.pop(RELAY_HUB_KEY, None)):
+        await hub.async_shutdown("unload")
 
     # The signaling connection goes last: the cameras just used it to hand
     # their open sessions back to the device.

@@ -191,6 +191,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         # Set when a session's incoming_call push arrives: the device drops an
         # unmute sent before it (pybticino send_player).
         self._incoming_call_events: dict[str, asyncio.Event] = {}
+        # Set when a rejected session's accepted_call or end push arrives so a
+        # reject waiting on the device can hang up promptly.
+        self._accepted_call_events: dict[str, asyncio.Event] = {}
+        self._call_ended_events: dict[str, asyncio.Event] = {}
         # How many seconds the bridge's clock runs ahead of the server (0 when on time).
         self._clock_lead = 0
         self._bridge_clock: tuple[int | float | None, int | float | None] = (None, None)
@@ -651,7 +655,14 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         )
 
     @callback
-    def _end_call(self, call: dict[str, Any], reason: str, event_type: str | None) -> None:
+    def _end_call(
+        self,
+        call: dict[str, Any],
+        reason: str,
+        event_type: str | None,
+        *,
+        keep_signaling_session: bool = False,
+    ) -> None:
         """Close a call that is over; ``event_type`` is how the history remembers it.
 
         A call that nobody ended is missed only when nobody took it either.
@@ -664,7 +675,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         if cancel_timeout := call.get("cancel_timeout"):
             cancel_timeout()
         session_id = call.get("session_id")
-        self._mark_session_closed(session_id)
+        self._mark_session_closed(session_id, keep_signaling_session=keep_signaling_session)
         self._stop_ringing(call)
         self._fire_call_event("end", call.get("module_id"), reason=reason, session_id=session_id)
         self._close_history_event(session_id, event_type)
@@ -756,6 +767,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
     def _process_call_end(self, extra_params: dict[str, Any], action: str) -> bool:
         """Handle a rescind (somebody took the call) or a terminate (it is over)."""
         session_id = extra_params.get("session_id")
+        if action == "terminate" and session_id and (ended := self._call_ended_events.get(session_id)):
+            ended.set()
         if self._is_session_recently_closed(session_id):
             _LOGGER.debug("Ignoring retransmitted %s for session %s (already closed)", action, session_id)
             return False
@@ -838,6 +851,11 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         """Whether a screen here is answering the call."""
         return session_id in self._taken_sessions
 
+    def has_taken_call(self, module_id: str | None) -> bool:
+        """Whether a call answered in Home Assistant is open on this unit."""
+        call = self._active_calls.get(module_id)
+        return bool(call and call.get("session_id") in self._taken_sessions)
+
     def was_rejected(self, session_id: str | None) -> bool:
         """Whether the call was rejected from Home Assistant."""
         return session_id in self._rejected_sessions
@@ -886,12 +904,12 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
             self.async_update_listeners()
 
     @callback
-    def reject_call(self, call: dict[str, Any]) -> None:
+    def reject_call(self, call: dict[str, Any], *, keep_signaling_session: bool = False) -> None:
         """End a ring that was rejected from Home Assistant."""
         if session_id := call.get("session_id"):
             self._taken_sessions.append(session_id)  # The cloud may still call it missed.
             self._rejected_sessions.append(session_id)
-        self._end_call(call, "rejected", EVENT_TYPE_REJECTED)
+        self._end_call(call, "rejected", EVENT_TYPE_REJECTED, keep_signaling_session=keep_signaling_session)
         self._announce_end(EVENT_TYPE_TERMINATED, call, call.get("device_id"), session_id)
         self.async_update_listeners()
 
@@ -981,6 +999,8 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         taken_here = (session_id or (call or {}).get("session_id")) in self._taken_sessions
 
         if event_type == "missed_call":
+            if session_id and (ended := self._call_ended_events.get(session_id)):
+                ended.set()
             if taken_here or (call and call.get("answered")):
                 # Somebody looked at the visitor or talked to them: the call is
                 # over, not missed. Without an open call it was hung up here
@@ -996,6 +1016,10 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
                 self._mark_session_closed(session_id)
                 self._close_history_event(session_id, EVENT_TYPE_MISSED_CALL)
             logbook_event, text = EVENT_LOGBOOK_MISSED_CALL, "Missed Call"
+        elif event_type == "accepted_call" and self.was_rejected(session_id):
+            if session_id and (accepted := self._accepted_call_events.get(session_id)):
+                accepted.set()
+            return False
         elif self.was_rejected(session_id):
             return False
         else:
@@ -1199,7 +1223,7 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         )
         _LOGGER.info("Backfilled call %s from polled events", session_id)
 
-    def _mark_session_closed(self, session_id: str | None) -> None:
+    def _mark_session_closed(self, session_id: str | None, *, keep_signaling_session: bool = False) -> None:
         """Record session_id as recently closed (for terminate/rescind dedup).
 
         Also opportunistically purges entries older than the dedup window so
@@ -1213,12 +1237,25 @@ class BticinoIntercomCoordinator(DataUpdateCoordinator):
         self._closed_sessions = {sid: ts for sid, ts in self._closed_sessions.items() if ts > cutoff}
         self._closed_sessions[session_id] = now
         self._incoming_call_events.pop(session_id, None)
-        if self._signaling_client:
+        if self._signaling_client and not keep_signaling_session:
             self._signaling_client.mark_session_ended(session_id)
 
     def incoming_call_event(self, session_id: str) -> asyncio.Event:
         """Return the event that is set once the session's incoming_call push arrives."""
         return self._incoming_call_events.setdefault(session_id, asyncio.Event())
+
+    def accepted_call_event(self, session_id: str) -> asyncio.Event:
+        """Return the event that is set once an accepted_call push arrives for a rejected session."""
+        return self._accepted_call_events.setdefault(session_id, asyncio.Event())
+
+    def call_ended_event(self, session_id: str) -> asyncio.Event:
+        """Return the event that is set if the device ends a session while a reject is running."""
+        return self._call_ended_events.setdefault(session_id, asyncio.Event())
+
+    def clear_reject_events(self, session_id: str) -> None:
+        """Remove temporary events created while rejecting a session."""
+        self._accepted_call_events.pop(session_id, None)
+        self._call_ended_events.pop(session_id, None)
 
     def _is_duplicate_status_push(self, event_type: str, extra_params: dict[str, Any]) -> bool:
         """Return True if this status push was already processed, else record it.

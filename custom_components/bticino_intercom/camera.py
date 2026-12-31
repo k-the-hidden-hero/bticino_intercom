@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -106,7 +107,9 @@ async def async_setup_entry(
         _LOGGER.warning("No bridge device ID found, cannot set up cameras.")
         return
 
-    signaling_client: SignalingClient = hass.data[DOMAIN][entry.entry_id]["signaling_client"]
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    signaling_client: SignalingClient = entry_data["signaling_client"]
+    relay_hub = entry_data.get("relay_hub")
 
     entities: list[Camera] = [BticinoSnapshotCamera(coordinator)]
 
@@ -123,6 +126,7 @@ async def async_setup_entry(
                 signaling_client,
                 module_id=mid,
                 module_name=mdata.get("name", mid),
+                relay_hub=relay_hub,
             )
         )
 
@@ -328,6 +332,7 @@ class BticinoWebRTCCamera(_VisitorCamera):
 
     _attr_supported_features = CameraEntityFeature.STREAM
     _attr_entity_registry_enabled_default = True
+    _attr_use_stream_for_stills = False
     if CameraEntityCapabilities is not None:
         # The device plays the audio it receives, so the 2026.11 frontend can
         # show its own talk button (Labs > Two-way audio, over HTTPS only).
@@ -342,11 +347,13 @@ class BticinoWebRTCCamera(_VisitorCamera):
         signaling_client: SignalingClient,
         module_id: str | None,
         module_name: str,
+        relay_hub: Any = None,
     ) -> None:
         """Initialize the WebRTC camera."""
         super().__init__(coordinator, module_id)
         Camera.__init__(self)
         self._signaling = signaling_client
+        self._relay_hub = relay_hub
         self._attr_unique_id = f"{coordinator.entry.entry_id}_webrtc_{module_id}"
         self._attr_name = module_name
         # The device streams to one client at a time, so a camera has one viewer.
@@ -356,6 +363,52 @@ class BticinoWebRTCCamera(_VisitorCamera):
         self._terminates: set[asyncio.Task] = set()
         # Why the last view was ended on purpose, and until when that stands.
         self._ended: tuple[datetime, WebRTCError] | None = None
+        if relay_hub is not None and module_id is not None:
+            relay_hub.register_stream_stopper(module_id, self._async_stop_ha_stream)
+
+    async def async_added_to_hass(self) -> None:
+        """Disable HA preload_stream so startup never opens a device session."""
+        await super().async_added_to_hass()
+        if self._relay_hub is not None and self.entity_id:
+            with suppress(Exception):
+                from homeassistant.components.camera.prefs import get_dynamic_camera_stream_settings
+
+                prefs = await get_dynamic_camera_stream_settings(self.hass, self.entity_id)
+                if prefs.preload_stream:
+                    prefs.preload_stream = False
+
+    async def stream_source(self) -> str | None:
+        """Return the loopback RTSP address when the experimental relay is active."""
+        if self._relay_hub is None or self._module_id is None:
+            return None
+        return self._relay_hub.rtsp_url(self._module_id)
+
+    async def async_create_stream(self):
+        """Create HA's Stream with a <=25s idle timeout and preload disabled."""
+        stream = await super().async_create_stream()
+        if stream is None or self._relay_hub is None:
+            return stream
+        if not getattr(stream, "_bticino_idle_wrapped", False):
+            from .relay import STREAM_IDLE_TIMEOUT_SECONDS
+
+            orig_add_provider = stream.add_provider
+
+            def _add_provider_short_idle(fmt: str, timeout: int | None = None):
+                if fmt == "recorder":
+                    return orig_add_provider(fmt, timeout=timeout)
+                clamped = (
+                    min(timeout, STREAM_IDLE_TIMEOUT_SECONDS) if timeout is not None else STREAM_IDLE_TIMEOUT_SECONDS
+                )
+                return orig_add_provider(fmt, timeout=clamped)
+
+            stream.add_provider = _add_provider_short_idle
+            stream._bticino_idle_wrapped = True
+        return stream
+
+    async def _async_stop_ha_stream(self) -> None:
+        """Stop HA's Stream worker so it drops its RTSP connection immediately."""
+        if self.stream is not None:
+            await self.stream.stop()
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -879,10 +932,19 @@ class BticinoWebRTCCamera(_VisitorCamera):
             if current.call and self.coordinator.is_open(current.call["session_id"]):
                 send_message(WebRTCError(code="busy", message="The call was answered on another screen"))
                 return
+            if call is None and self._relay_hub is not None:
+                self._fail(current, "replaced", "The video was opened on another screen", on_purpose=True)
+        if call is None and self._relay_hub is not None:
+            await self._relay_hub.async_handle_webrtc_offer(self._module_id, offer_sdp, session_id, send_message)
+            return
+        if current := self._viewer:
             self._fail(current, "replaced", "The video was opened on another screen", on_purpose=True)
 
         viewer = self._viewer = _Viewer(session_id, send_message, call)
         try:
+            if call and self._relay_hub is not None:
+                # Let go of the device before the direct ring answer claims it.
+                await self._relay_hub.async_release_device(self._module_id, "ring_preempt")
             # The 2026.11 talk button closes the stream and re-offers at once;
             # the closed session has to be gone before we ask for a new one.
             await self._async_finish_terminates()
@@ -1119,6 +1181,9 @@ class BticinoWebRTCCamera(_VisitorCamera):
         If the signaling session isn't ready yet, buffer the candidate
         and send it once the session is established.
         """
+        if self._relay_hub is not None and self._relay_hub.has_viewer(session_id):
+            await self._relay_hub.async_on_webrtc_candidate(session_id, candidate)
+            return
         viewer = self._viewer
         if viewer is None or viewer.session_id != session_id:
             return  # A candidate of a stream this camera no longer serves.
@@ -1151,6 +1216,9 @@ class BticinoWebRTCCamera(_VisitorCamera):
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
         """Close the stream a frontend no longer shows."""
+        if self._relay_hub is not None and self._relay_hub.has_viewer(session_id):
+            self.hass.async_create_task(self._relay_hub.async_close_webrtc_session(session_id))
+            return
         if self._viewer and self._viewer.session_id == session_id:
             self._ended = None  # Whoever watched is in charge, and may open it again.
             self._close(self._viewer)
@@ -1192,6 +1260,9 @@ class BticinoWebRTCCamera(_VisitorCamera):
 
     async def async_will_remove_from_hass(self) -> None:
         """Hand the open session back while the signaling connection is still there."""
+        await self._async_stop_ha_stream()
+        if self._relay_hub is not None and self._module_id is not None:
+            await self._relay_hub.async_release_device(self._module_id, "entity_removed")
         if self._viewer:
             self._close(self._viewer)
         await self._async_finish_terminates()

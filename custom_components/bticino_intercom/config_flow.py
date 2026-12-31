@@ -28,6 +28,7 @@ from .const import (
     OPT_HISTORY_MAX_EVENTS,
     OPT_HISTORY_RETENTION_DAYS,
     OPT_PLACEHOLDER_COLOR,
+    OPT_VIDEO_RELAY,
     PLACEHOLDER_AUTOMATIC,
     PLACEHOLDER_COLORS,
 )
@@ -72,6 +73,7 @@ def _options_schema(current: Mapping[str, Any]) -> vol.Schema:
                     translation_key="placeholder_color",
                 )
             ),
+            vol.Optional(OPT_VIDEO_RELAY, default=current.get(OPT_VIDEO_RELAY, False)): selector.BooleanSelector(),
         }
     )
 

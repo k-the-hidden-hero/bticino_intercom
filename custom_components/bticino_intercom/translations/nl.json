@@ -31,7 +31,11 @@
           "history_enabled": "Oproepgeschiedenis opslaan (momentopnamen en miniaturen op schijf)",
           "history_retention_days": "Aantal dagen dat oproepen worden bewaard",
           "history_max_events": "Maximumaantal opgeslagen oproepen",
-          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto"
+          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto",
+          "video_relay": "Livevideo doorgeven voor Firefox, tv en HomeKit (experimenteel)"
+        },
+        "data_description": {
+          "video_relay": "Weigert een oproep ook met een kort moment stille audio, voor intercoms die na het weigeren blijven rinkelen."
         }
       }
     },
@@ -56,7 +60,11 @@
           "history_enabled": "Oproepgeschiedenis opslaan (momentopnamen en miniaturen op schijf)",
           "history_retention_days": "Aantal dagen dat oproepen worden bewaard",
           "history_max_events": "Maximumaantal opgeslagen oproepen",
-          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto"
+          "placeholder_color": "Kleur van de afbeelding bij oproepen zonder foto",
+          "video_relay": "Livevideo doorgeven voor Firefox, tv en HomeKit (experimenteel)"
+        },
+        "data_description": {
+          "video_relay": "Weigert een oproep ook met een kort moment stille audio, voor intercoms die na het weigeren blijven rinkelen."
         }
       }
     }

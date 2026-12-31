@@ -31,7 +31,11 @@
           "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
           "history_retention_days": "Çağrıların saklanacağı gün sayısı",
           "history_max_events": "Saklanacak en fazla çağrı sayısı",
-          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi"
+          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi",
+          "video_relay": "Firefox, TV ve HomeKit için canlı videoyu aktar (deneysel)"
+        },
+        "data_description": {
+          "video_relay": "Reddettikten sonra çalmaya devam eden interkomlar için, aramayı kısa bir sessiz ses bağlantısıyla da reddeder."
         }
       }
     },
@@ -56,7 +60,11 @@
           "history_enabled": "Çağrı geçmişini kaydet (anlık görüntüler ve küçük resimler diskte)",
           "history_retention_days": "Çağrıların saklanacağı gün sayısı",
           "history_max_events": "Saklanacak en fazla çağrı sayısı",
-          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi"
+          "placeholder_color": "Fotoğrafsız aramalarda gösterilen resmin rengi",
+          "video_relay": "Firefox, TV ve HomeKit için canlı videoyu aktar (deneysel)"
+        },
+        "data_description": {
+          "video_relay": "Reddettikten sonra çalmaya devam eden interkomlar için, aramayı kısa bir sessiz ses bağlantısıyla da reddeder."
         }
       }
     }

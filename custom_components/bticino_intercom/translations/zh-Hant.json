@@ -31,7 +31,11 @@
           "history_enabled": "儲存通話紀錄（快照與縮圖存於磁碟）",
           "history_retention_days": "通話保留天數",
           "history_max_events": "儲存通話數量上限",
-          "placeholder_color": "無照片呼叫所顯示圖片的顏色"
+          "placeholder_color": "無照片呼叫所顯示圖片的顏色",
+          "video_relay": "為 Firefox、電視與 HomeKit 中繼即時視訊（實驗性）"
+        },
+        "data_description": {
+          "video_relay": "它也會先建立片刻靜音音訊再拒接來電，適用於拒接後仍繼續響鈴的對講機。"
         }
       }
     },
@@ -56,7 +60,11 @@
           "history_enabled": "儲存通話紀錄（快照與縮圖存於磁碟）",
           "history_retention_days": "通話保留天數",
           "history_max_events": "儲存通話數量上限",
-          "placeholder_color": "無照片呼叫所顯示圖片的顏色"
+          "placeholder_color": "無照片呼叫所顯示圖片的顏色",
+          "video_relay": "為 Firefox、電視與 HomeKit 中繼即時視訊（實驗性）"
+        },
+        "data_description": {
+          "video_relay": "它也會先建立片刻靜音音訊再拒接來電，適用於拒接後仍繼續響鈴的對講機。"
         }
       }
     }

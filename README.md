@@ -74,7 +74,7 @@ The integration fires these events on the Home Assistant bus, for automations:
 
 While somebody rings, the call binary sensor has the same details in its `ringing` attribute: `session_id`, `snapshot_url`, `vignette_url` and `stored`.
 
-The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. When the video of the ring has not reached Home Assistant there is nothing to end from here: only Home Assistant stops ringing.
+The `bticino_intercom.reject_call` action rejects the ring for everybody, and fails when the request cannot be sent. An intercom ignores a plain refusal, so the integration takes the call and hangs up: the phones stop ringing at once, and the action lasts about three seconds. The call history says `rejected`. A call that somebody has already answered, or is answering in Home Assistant, goes on. When the video of the ring has not reached Home Assistant there is nothing to end from here: only Home Assistant stops ringing. Some intercoms (reported on a Classe 300 EOS, and on a Classe 100X with hardware 200) ignore a reject that has no audio connection behind it and keep ringing; with the experimental video relay option on, Home Assistant connects a moment of silent audio first. So far, this has only been tested against a simulated intercom.
 
 ### While the doorbell rings
 
@@ -131,6 +131,16 @@ Things to know:
 - Pressing the microphone restarts the stream: the player closes the running session and opens a new one that carries your voice. The video drops for a moment.
 - To answer a ring, use the BTicino card. While the doorbell rings, Home Assistant's player shows the visitor's photo and keeps its microphone button off (see [While the doorbell rings](#while-the-doorbell-rings)). When the live view was already open, pressing the microphone answers the call.
 - The browser limits below still apply: the intercom only works with Chromium-based browsers.
+
+### Experimental live video relay (Firefox, TV, HomeKit)
+
+By default, live video goes straight between the browser and the intercom. The integration options include an experimental **Relay live video for Firefox, TV and HomeKit** toggle (off by default). When enabled:
+
+- Home Assistant opens one live-view session on the intercom and shares it across any number of viewers, translating RTP payload types so Firefox and Home Assistant's own player can receive video and two-way audio.
+- Entrance cameras expose a local RTSP stream (`127.0.0.1` only) carrying H264 video and Opus audio for Home Assistant's `stream` component, unlocking HLS, Cast/TV (`camera.play_stream`), HomeKit Bridge and `camera.record`. Because Home Assistant's `stream` component accepts only AAC and MP3 audio, HLS, Cast and `camera.record` have video only (no sound). HomeKit Bridge runs its own `ffmpeg` against the local RTSP stream and can decode/transcode Opus when audio is enabled in HomeKit (not yet verified on a real Apple Home hub).
+- Incoming calls are still answered directly between the browser and the intercom, and Call Home is unchanged.
+- Turning the option on installs `aiortc` on demand; if it cannot be installed or started, the integration logs a warning and falls back to the direct path.
+- Keep Home Assistant's **Preload stream** camera setting off: preloading would hold one of the intercom's peer slots permanently.
 
 ### Light as Lock mode
 

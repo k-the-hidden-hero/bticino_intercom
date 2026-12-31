@@ -72,7 +72,7 @@ jobs:
           pip install --upgrade pip
           # habluetooth 10 dropped recover_adapter, which HA 2026.10's test fixtures still patch.
           pip install pytest pytest-asyncio pytest-homeassistant-custom-component freezegun "habluetooth<10"
-          pip install websockets PyTurboJPEG
+          pip install websockets PyTurboJPEG "aiortc==1.18.0"
           # Same requirement as the integration, so CI tests what HA installs.
           jq -r '.requirements[]' custom_components/bticino_intercom/manifest.json | xargs pip install
 

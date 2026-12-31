@@ -31,7 +31,11 @@
           "history_enabled": "Salva la cronologia delle chiamate (istantanee e miniature su disco)",
           "history_retention_days": "Giorni di conservazione delle chiamate",
           "history_max_events": "Numero massimo di chiamate salvate",
-          "placeholder_color": "Colore dell'immagine per le chiamate senza foto"
+          "placeholder_color": "Colore dell'immagine per le chiamate senza foto",
+          "video_relay": "Inoltra il video in diretta per Firefox, TV e HomeKit (sperimentale)"
+        },
+        "data_description": {
+          "video_relay": "Rifiuta anche una chiamata con un breve istante di audio silenzioso, per i videocitofoni che continuano a squillare dopo il rifiuto."
         }
       }
     },
@@ -56,7 +60,11 @@
           "history_enabled": "Salva la cronologia delle chiamate (istantanee e miniature su disco)",
           "history_retention_days": "Giorni di conservazione delle chiamate",
           "history_max_events": "Numero massimo di chiamate salvate",
-          "placeholder_color": "Colore dell'immagine per le chiamate senza foto"
+          "placeholder_color": "Colore dell'immagine per le chiamate senza foto",
+          "video_relay": "Inoltra il video in diretta per Firefox, TV e HomeKit (sperimentale)"
+        },
+        "data_description": {
+          "video_relay": "Rifiuta anche una chiamata con un breve istante di audio silenzioso, per i videocitofoni che continuano a squillare dopo il rifiuto."
         }
       }
     }

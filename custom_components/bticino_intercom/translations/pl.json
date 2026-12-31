@@ -31,7 +31,11 @@
           "history_enabled": "Zapisuj historię połączeń (zdjęcia i miniatury na dysku)",
           "history_retention_days": "Liczba dni przechowywania połączeń",
           "history_max_events": "Maksymalna liczba zapisanych połączeń",
-          "placeholder_color": "Kolor obrazu dla połączeń bez zdjęcia"
+          "placeholder_color": "Kolor obrazu dla połączeń bez zdjęcia",
+          "video_relay": "Przekazuj wideo na żywo dla Firefox, TV i HomeKit (eksperymentalne)"
+        },
+        "data_description": {
+          "video_relay": "Odrzuca też połączenie z krótką chwilą cichego dźwięku, dla wideodomofonów, które nadal dzwonią po odrzuceniu."
         }
       }
     },
@@ -56,7 +60,11 @@
           "history_enabled": "Zapisuj historię połączeń (zdjęcia i miniatury na dysku)",
           "history_retention_days": "Liczba dni przechowywania połączeń",
           "history_max_events": "Maksymalna liczba zapisanych połączeń",
-          "placeholder_color": "Kolor obrazu dla połączeń bez zdjęcia"
+          "placeholder_color": "Kolor obrazu dla połączeń bez zdjęcia",
+          "video_relay": "Przekazuj wideo na żywo dla Firefox, TV i HomeKit (eksperymentalne)"
+        },
+        "data_description": {
+          "video_relay": "Odrzuca też połączenie z krótką chwilą cichego dźwięku, dla wideodomofonów, które nadal dzwonią po odrzuceniu."
         }
       }
     }
