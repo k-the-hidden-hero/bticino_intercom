@@ -28,6 +28,7 @@ from .device_stream import (
     build_ice_servers,
     close_peer_connection,
     parse_h264_rtp,
+    refuse_call_with_media,
     strip_candidates,
 )
 
@@ -486,6 +487,7 @@ class RelayHub:
         self._viewers: dict[str, WebRTCViewer] = {}
         self._rtsp = LocalRTSPServer(self)
         self._stop_streams: dict[str, Callable[[], Any]] = {}
+        self._reject_tasks: set[asyncio.Task[None]] = set()
 
     async def async_start(self) -> None:
         await self._rtsp.start()
@@ -507,7 +509,7 @@ class RelayHub:
         return bool(fn(module_id) or (dev and fn(dev)))
 
     def is_untaken_ring(self, module_id: str) -> bool:
-        return self._call_check(module_id, "untaken_call")
+        return bool(self._reject_tasks) or self._call_check(module_id, "untaken_call")
 
     def is_answered_call_open(self, module_id: str) -> bool:
         return self._call_check(module_id, "has_taken_call")
@@ -649,8 +651,45 @@ class RelayHub:
 
             self.hass.async_create_task(_stop_bg())
 
+    async def async_reject_call(
+        self,
+        session_id: str,
+        offer_sdp: str,
+        *,
+        module_id: str | None = None,
+        accepted_event: asyncio.Event | None = None,
+        ended_event: asyncio.Event | None = None,
+    ) -> None:
+        """Reject a ring with brief silent WebRTC media, preempting any live view first."""
+        if module_id:
+            await self.async_release_device(module_id, "ring_preempt")
+        task = asyncio.get_running_loop().create_task(
+            refuse_call_with_media(
+                self.signaling,
+                session_id,
+                offer_sdp,
+                ice_servers=self.coordinator.turn_servers,
+                accepted_event=accepted_event,
+                ended_event=ended_event,
+            )
+        )
+        self._reject_tasks.add(task)
+        task.add_done_callback(self._reject_tasks.discard)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+
     async def async_shutdown(self, reason: str = "unload") -> None:
         """Close all viewers, terminate all device sessions, and stop the RTSP server."""
+        if self._reject_tasks:
+            tasks = list(self._reject_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         for module_id in set(self._relays) | set(self._stop_streams):
             await self.async_release_device(module_id, reason)
         for sid in list(self._viewers):

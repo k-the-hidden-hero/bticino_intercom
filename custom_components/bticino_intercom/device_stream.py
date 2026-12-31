@@ -12,7 +12,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from pybticino import SessionHandler, SignalingClient
+from pybticino import PyBticinoException, SessionHandler, SignalingClient
+from pybticino.sdp import answer_with_offered
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,6 +24,10 @@ OPUS_SILENCE_FRAME = b"\xf8\xff\xfe"  # 20 ms 48 kHz Opus silence
 ANSWER_TIMEOUT_SECONDS = 20.0
 NO_VIDEO_TIMEOUT_SECONDS = 10.0
 MIN_VIDEO_FRAMES = 10
+REJECT_MEDIA_CONNECT_TIMEOUT = 4.0
+REJECT_ACCEPTED_TIMEOUT = 2.0
+REJECT_FALLBACK_UNMUTE_DELAY = 1.0
+_SILENCE_PACKETS_BEFORE_UNMUTE = 5
 
 
 def assert_aiortc_version() -> None:
@@ -85,7 +90,7 @@ async def close_peer_connection(pc: Any) -> None:
                     await task
 
 
-async def add_ice_candidate(pc: Any, raw: str, mline: int | None) -> None:
+async def add_ice_candidate(pc: Any, raw: str, mline: int | None, mid: str | None = None) -> None:
     """Parse one SDP candidate line and add it to ``pc``."""
     from aiortc.sdp import candidate_from_sdp
 
@@ -93,7 +98,12 @@ async def add_ice_candidate(pc: Any, raw: str, mline: int | None) -> None:
         return
     with suppress(ValueError, RuntimeError):
         parsed = candidate_from_sdp(raw.removeprefix("candidate:"))
-        parsed.sdpMLineIndex = mline or 0
+        if mline is not None:
+            parsed.sdpMLineIndex = mline
+        elif mid is not None:
+            parsed.sdpMid = mid
+        else:
+            parsed.sdpMLineIndex = 0
         await pc.addIceCandidate(parsed)
 
 
@@ -219,6 +229,228 @@ def _device_codecs() -> tuple[list[Any], list[Any]]:
         for pt, prof in ((H264_PT, "42e01f"), (H264_BASELINE_PT, "42001f"))
     ]
     return video, [RTCRtpCodecParameters(mimeType="audio/opus", clockRate=48000, channels=2, payloadType=OPUS_PT)]
+
+
+async def refuse_call_with_media(
+    signaling: SignalingClient,
+    session_id: str,
+    offer_sdp: str,
+    *,
+    ice_servers: list[dict[str, Any]] | None = None,
+    accepted_event: asyncio.Event | None = None,
+    ended_event: asyncio.Event | None = None,
+) -> None:
+    """Reject a ring with brief silent WebRTC media, unmute, and hang up by name."""
+    from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+    from aiortc.rtp import HeaderExtensionsMap, RtpPacket
+
+    started_at = time.monotonic()
+    pc: Any = None
+    audio_tx: Any = None
+    audio_pt = OPUS_PT
+    media_connected, state_changed = asyncio.Event(), asyncio.Event()
+    connected_at: float | None = None
+    media_failed = device_ended = silence_ready = closed = False
+
+    async def _drop_rtp(_packet: Any, arrival_time_ms: int) -> None:
+        del arrival_time_ms
+
+    try:
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=build_ice_servers(ice_servers)))
+
+        @pc.on("connectionstatechange")
+        def _on_state() -> None:
+            nonlocal connected_at, media_failed
+            if pc.connectionState == "connected":
+                connected_at = connected_at or time.monotonic()
+                media_connected.set()
+                state_changed.set()
+            elif pc.connectionState in ("failed", "closed") and connected_at is None:
+                media_failed = True
+                state_changed.set()
+
+        await pc.setRemoteDescription(RTCSessionDescription(offer_sdp, "offer"))
+        if not pc.getTransceivers():
+            raise ValueError("Offer contains no media sections")
+        for tr in pc.getTransceivers():
+            if tr.kind == "video":
+                tr.direction = "recvonly"
+            elif tr.kind == "audio":
+                tr.direction = "sendrecv"
+                audio_tx = tr.sender
+                audio_pt = next((c.payloadType for c in tr._codecs if c.mimeType.lower() == "audio/opus"), OPUS_PT)
+            tr.receiver._handle_rtp_packet = _drop_rtp
+        await pc.setLocalDescription(await pc.createAnswer())
+
+        sdp_lines, local_cands, seen_cands, mline = [], [], set(), -1
+        for line in pc.localDescription.sdp.splitlines():
+            if line.startswith("m="):
+                mline += 1
+                sdp_lines.append(line)
+            elif line.startswith("a=candidate:"):
+                cand = line[2:].strip()
+                if cand not in seen_cands:
+                    seen_cands.add(cand)
+                    local_cands.append((max(mline, 0), cand))
+            elif not line.startswith("a=end-of-candidates"):
+                sdp_lines.append(line)
+        answer_sdp = answer_with_offered("\r\n".join(sdp_lines) + "\r\n", offer_sdp)
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.debug("Could not build WebRTC reject answer (%s); falling back to refuse_call", type(err).__name__)
+        if pc is not None:
+            await close_peer_connection(pc)
+        await signaling.refuse_call(session_id, offer_sdp)
+        _LOGGER.info(
+            "BTicino call reject finished: mode=without_media reason=pc_error "
+            "connect_ms=-1 accepted_call=False accepted_ms=-1 total_ms=%d",
+            round((time.monotonic() - started_at) * 1000),
+        )
+        return
+
+    async def _wait_until(done: Callable[[], bool], timeout: float, *extra: asyncio.Event | None) -> None:
+        deadline = time.monotonic() + timeout
+        while not done() and (left := deadline - time.monotonic()) > 0:
+            state_changed.clear()
+            if done():
+                return
+            tasks = [asyncio.create_task(ev.wait()) for ev in (state_changed, *(e for e in extra if e is not None))]
+            try:
+                await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _send_silence() -> None:
+        nonlocal silence_ready
+        try:
+            await media_connected.wait()
+            if closed or audio_tx is None:
+                return
+            ext_map, seq, ts, ssrc, next_tick, sent = HeaderExtensionsMap(), 1, 0, audio_tx._ssrc, time.monotonic(), 0
+            while not closed:
+                transport = audio_tx.transport or next(
+                    (t.sender.transport for t in pc.getTransceivers() if getattr(t.sender, "transport", None)), None
+                )
+                if not transport or transport.state != "connected":
+                    await asyncio.sleep(0.02)
+                    continue
+                pkt = RtpPacket(
+                    payload_type=audio_pt, sequence_number=seq, timestamp=ts, ssrc=ssrc, payload=OPUS_SILENCE_FRAME
+                )
+                with suppress(ConnectionError, OSError, RuntimeError):
+                    await transport._send_rtp(pkt.serialize(ext_map))
+                sent += 1
+                if sent == _SILENCE_PACKETS_BEFORE_UNMUTE:
+                    silence_ready = True
+                    state_changed.set()
+                seq, ts, next_tick = (seq + 1) & 0xFFFF, (ts + 960) & 0xFFFFFFFF, next_tick + 0.02
+                if (delay := next_tick - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
+                else:
+                    next_tick = time.monotonic()
+        except asyncio.CancelledError:
+            pass
+
+    async def on_candidate(_dev_sess: str, ice: dict[str, Any]) -> None:
+        if not closed:
+            await add_ice_candidate(
+                pc,
+                ice.get("candidate", ""),
+                ice.get("sdp_m_line_index", ice.get("sdpMLineIndex")),
+                ice.get("sdpMid", ice.get("sdp_mid")),
+            )
+
+    async def on_event(_dev_sess: str, event_type: str, _data: dict[str, Any]) -> None:
+        nonlocal device_ended
+        if event_type == "terminate":
+            device_ended = True
+            state_changed.set()
+
+    def _ended() -> bool:
+        return device_ended or bool(ended_event and ended_event.is_set())
+
+    mode, reason, connect_ms, accepted_call, accepted_ms = "without_media", "ok", -1, False, -1
+    silence_task: asyncio.Task[None] | None = None
+    taken = True  # Also when no ack comes: the device may have the answer.
+
+    try:
+        answer_at = time.monotonic()
+        ack = await signaling.send_answer(
+            answer_sdp, session_id=session_id, handler=SessionHandler(on_candidate=on_candidate, on_event=on_event)
+        )
+        if ack and ack.get("error"):
+            taken = False  # Somebody else may be talking on it.
+            signaling.mark_session_ended(session_id)
+            reason = "answer_refused"
+            raise PyBticinoException(f"Answer refused: {ack['error']}")
+
+        for mline, cand in local_cands:
+            await signaling.send_candidate(candidate=cand, sdp_m_line_index=mline, session_id=session_id)
+
+        if audio_tx is not None:
+            silence_task = asyncio.get_running_loop().create_task(_send_silence())
+
+        await _wait_until(
+            lambda: connected_at is not None or media_failed or _ended(), REJECT_MEDIA_CONNECT_TIMEOUT, ended_event
+        )
+        if connected_at is not None and not _ended():
+            mode, connect_ms = "with_media", round((connected_at - answer_at) * 1000)
+            if audio_tx is not None:
+                await _wait_until(lambda: silence_ready or _ended(), 0.25, ended_event)
+        elif not _ended():
+            reason = "media_failed" if media_failed else "media_timeout"
+            if (remaining := REJECT_FALLBACK_UNMUTE_DELAY - (time.monotonic() - answer_at)) > 0:
+                await _wait_until(_ended, remaining, ended_event)
+
+        if _ended():
+            reason = "device_ended"
+        else:
+            unmute_at = time.monotonic()
+            await signaling.ensure_connected()
+            ack = await signaling.send_player("unmute", session_id=session_id)
+            if ack and ack.get("error"):
+                reason = "unmute_refused"
+                raise PyBticinoException(f"Unmute refused: {ack['error']}")
+            await _wait_until(
+                lambda: bool(accepted_event and accepted_event.is_set()) or _ended(),
+                REJECT_ACCEPTED_TIMEOUT,
+                accepted_event,
+                ended_event,
+            )
+            if accepted_event and accepted_event.is_set():
+                accepted_call, accepted_ms = True, round((time.monotonic() - unmute_at) * 1000)
+    except asyncio.CancelledError:
+        reason = "cancelled"
+        raise
+    except Exception:
+        reason = "error" if reason == "ok" else reason
+        raise
+    finally:
+        closed = True
+        media_connected.set()
+        if silence_task is not None:
+            silence_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await silence_task
+        await close_peer_connection(pc)
+        if taken:
+            try:
+                async with asyncio.timeout(5):
+                    await signaling.ensure_connected()
+                    await signaling.send_terminate(session_id)
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.debug("Terminate for rejected session failed: %s", type(err).__name__)
+        _LOGGER.info(
+            "BTicino call reject finished: mode=%s reason=%s connect_ms=%d accepted_call=%s accepted_ms=%d total_ms=%d",
+            mode,
+            reason,
+            connect_ms,
+            accepted_call,
+            accepted_ms,
+            round((time.monotonic() - started_at) * 1000),
+        )
 
 
 class DeviceLiveSession:

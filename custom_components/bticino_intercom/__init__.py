@@ -409,9 +409,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if entry_id not in entries:
                 raise ServiceValidationError(f"No BTicino intercom is set up as {entry_id}")
             entries = {entry_id: entries[entry_id]}
+        relay_hub = None
         for data in entries.values():
             coord, sig = data[COORDINATOR_KEY], data[SIGNALING_CLIENT_KEY]
             if ringing := coord.ringing_call(call.data.get("session_id")):
+                relay_hub = data.get(RELAY_HUB_KEY)
                 break
         else:
             _LOGGER.debug("reject_call: nobody is ringing")
@@ -430,8 +432,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await sig.ensure_ready()
             if coord.is_taken(session_id) or not coord.is_waiting(session_id):
                 return  # Answered or over meanwhile: this would hang up on somebody.
-            coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
-            await sig.refuse_call(session_id, offer)
+            if relay_hub is None:
+                coord.reject_call(ringing)  # The bell stops here first: the rest takes seconds.
+                await sig.refuse_call(session_id, offer)
+                return
+            accepted_event = coord.accepted_call_event(session_id)
+            ended_event = coord.call_ended_event(session_id)
+            coord.reject_call(ringing, keep_signaling_session=True)
+            try:
+                await relay_hub.async_reject_call(
+                    session_id,
+                    offer,
+                    module_id=ringing.get("module_id"),
+                    accepted_event=accepted_event,
+                    ended_event=ended_event,
+                )
+            finally:
+                coord.clear_reject_events(session_id)
         except (PyBticinoException, OSError, TimeoutError) as err:
             raise HomeAssistantError(f"The call could not be rejected: {err}") from err
 
