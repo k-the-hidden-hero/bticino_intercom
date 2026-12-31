@@ -272,6 +272,36 @@ async def test_the_last_event_is_the_newer_of_the_push_and_the_poll(
     assert _state(hass, "last_event_type").state == expected
 
 
+async def test_a_bridge_clock_ahead_does_not_put_last_call_in_the_future(
+    hass: HomeAssistant, mock_setup_entry: MockConfigEntry
+) -> None:
+    """With the bridge 409 s ahead, last_call_timestamp is corrected and a newer push still wins."""
+    coordinator = _get_coordinator(hass, mock_setup_entry)
+    now = 1700000000
+    coordinator.account.async_get_home_status.return_value = {
+        "status": "ok",
+        "time_server": now,
+        "body": {"home": {"modules": [{"id": BRIDGE_MAC, "timestamp": now + 409, "reachable": True}]}},
+    }
+    coordinator.account.async_get_events.return_value = {
+        "body": {"home": {"events": [_call("missed_call", now + 408)]}}
+    }
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert _state(hass, "last_call_timestamp").state == datetime.fromtimestamp(now - 1, UTC).isoformat()
+    # A new push 60 s later must beat the older polled call (which was raw now+408).
+    pushed = {
+        "type": "accepted_call",
+        "timestamp": datetime.fromtimestamp(now + 60, UTC),
+        "time": now + 60,
+        "module_id": BRIDGE_MAC,
+        "session_id": "pushed_after",
+    }
+    await _show(hass, mock_setup_entry, last_event=pushed)
+    assert _state(hass, "last_event_type").state == "accepted_call"
+
+
 async def test_a_push_without_the_device_time_counts_from_its_arrival(
     hass: HomeAssistant, mock_setup_entry: MockConfigEntry
 ) -> None:
