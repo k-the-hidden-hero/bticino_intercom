@@ -18,7 +18,7 @@ from custom_components.bticino_intercom.coordinator import (
     BticinoIntercomCoordinator,
 )
 
-from .conftest import BRIDGE_MAC, DOORLOCK_ID, HOME_ID, STAIRCASE_LIGHT_ID
+from .conftest import BRIDGE_MAC, DOORLOCK_ID, EXTERNAL_UNIT_ID, HOME_ID, SESSION_ID, STAIRCASE_LIGHT_ID
 
 OTHER_HOME_ID = "fedcba9876543210fedcba98"
 OTHER_BRIDGE_MAC = "00:03:50:00:00:02"
@@ -277,3 +277,139 @@ async def test_a_module_that_was_missing_at_setup_gets_its_entities(
         polled.data = await polled._async_update_data()
         polled.data = await polled._async_update_data()
         reload.assert_called_once_with(polled.entry.entry_id)
+
+
+def _status_with_clock(time_server: int, bridge_timestamp: int) -> dict[str, Any]:
+    """Build a homestatus answer with server time and a bridge timestamp."""
+    return {
+        "status": "ok",
+        "time_server": time_server,
+        "body": {"home": {"modules": [{"id": BRIDGE_MAC, "timestamp": bridge_timestamp, "reachable": True}]}},
+    }
+
+
+def _call_event(ts: int, expires_at: int) -> dict[str, Any]:
+    """Build one polled call event as returned by getevents."""
+    return {
+        "id": "evt_clock",
+        "type": "outdoor",
+        "time": ts,
+        "module_id": EXTERNAL_UNIT_ID,
+        "subevents": [
+            {
+                "type": "missed_call",
+                "time": ts,
+                "session_id": SESSION_ID,
+                "snapshot": {"url": "https://example.com/snap.jpg", "expires_at": expires_at},
+            }
+        ],
+    }
+
+
+async def test_a_bridge_clock_ahead_of_the_server_corrects_polled_events_and_backfill(
+    polled: BticinoIntercomCoordinator,
+) -> None:
+    """Classe 300 EOS can run minutes ahead: polled events and history backfill must not sit in the future."""
+    now = int(dt_util.utcnow().timestamp())
+    expires_at = now + 86400
+    polled.account.async_get_home_status.return_value = _status_with_clock(now, now + 409)
+    polled.account.async_get_events.return_value = {"body": {"home": {"events": [_call_event(now + 408, expires_at)]}}}
+    polled.history = MagicMock()
+    polled.history.get_event.return_value = None
+    polled.history.async_record_call = AsyncMock()
+    polled.history.async_close_call = AsyncMock()
+
+    data = await polled._async_update_data()
+    if polled._backfill_task:
+        await polled._backfill_task
+
+    [event] = data["events_history"][HOME_ID]
+    assert event["time"] == now - 1
+    assert event["subevents"][0]["time"] == now - 1
+    assert event["subevents"][0]["snapshot"]["expires_at"] == expires_at
+    assert polled.history.async_record_call.await_args.kwargs["event_timestamp"] == now - 1
+    assert polled.history.async_close_call.await_args.kwargs["ended_at"] == now - 1
+
+
+@pytest.mark.parametrize("delta", [-600, -10, 0, 5])
+async def test_a_clock_in_the_past_or_on_time_leaves_events_untouched(
+    polled: BticinoIntercomCoordinator, delta: int
+) -> None:
+    """A timestamp in the past only means no recent report; a right clock sees no change at all."""
+    now = int(dt_util.utcnow().timestamp())
+    polled.account.async_get_home_status.return_value = _status_with_clock(now, now + delta)
+    polled.account.async_get_events.return_value = {"body": {"home": {"events": [_call_event(now - 60, now + 86400)]}}}
+
+    data = await polled._async_update_data()
+
+    [event] = data["events_history"][HOME_ID]
+    assert event["time"] == now - 60
+    assert event["subevents"][0]["time"] == now - 60
+
+
+async def test_clock_correction_does_not_jump_as_status_ages_across_polls(
+    polled: BticinoIntercomCoordinator,
+) -> None:
+    """The same event must keep the same corrected time on subsequent polls."""
+    base = int(dt_util.utcnow().timestamp())
+    raw_event = _call_event(base + 408, base + 86400)
+    polled.account.async_get_events.return_value = {"body": {"home": {"events": [raw_event]}}}
+
+    # Poll 1: fresh status report, bridge is +409 s ahead.
+    polled.account.async_get_home_status.return_value = _status_with_clock(base, base + 409)
+    first = (await polled._async_update_data())["events_history"][HOME_ID][0]["time"]
+    assert first == base - 1
+
+    # Poll 2: 5 min later, same old status report (lead dropped to +109 s).
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 300, base + 409)
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == first
+
+    # Poll 3: 10 min later, new report that is 90 s old when polled (lead +319 s).
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 600, base + 919)
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == first
+
+    # Poll 4: 15 min later, fresh report with +3 s jitter (lead +412 s).
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 900, base + 1312)
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == first
+
+
+async def test_clock_correction_clears_when_bridge_clock_is_synced(
+    polled: BticinoIntercomCoordinator,
+) -> None:
+    """When NTP later fixes the bridge's clock, events stop being shifted."""
+    base = int(dt_util.utcnow().timestamp())
+    polled.account.async_get_home_status.return_value = _status_with_clock(base, base + 409)
+    polled.account.async_get_events.return_value = {
+        "body": {"home": {"events": [_call_event(base + 408, base + 86400)]}}
+    }
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == base - 1
+
+    # Bridge syncs NTP: timestamp moves backwards to server time.
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 300, base + 295)
+    polled.account.async_get_events.return_value = {
+        "body": {"home": {"events": [_call_event(base + 290, base + 86400)]}}
+    }
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == base + 290
+
+
+async def test_clock_correction_clears_even_when_sync_happens_after_timestamp_advances(
+    polled: BticinoIntercomCoordinator,
+) -> None:
+    """If NTP fixes the clock long enough later that timestamp never goes backwards, new reports still prove it."""
+    base = int(dt_util.utcnow().timestamp())
+    polled.account.async_get_home_status.return_value = _status_with_clock(base, base + 409)
+    polled.account.async_get_events.return_value = {
+        "body": {"home": {"events": [_call_event(base + 408, base + 86400)]}}
+    }
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == base - 1
+
+    # 10 min later, bridge synced NTP; timestamp > previous (base+409), so first poll cannot yet rule out 409 s.
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 600, base + 595)
+    await polled._async_update_data()
+
+    # 5 min later, a new report at base+895 happened after base+600, so lead <= 295 < 409 - tolerance.
+    polled.account.async_get_home_status.return_value = _status_with_clock(base + 900, base + 895)
+    polled.account.async_get_events.return_value = {
+        "body": {"home": {"events": [_call_event(base + 890, base + 86400)]}}
+    }
+    assert (await polled._async_update_data())["events_history"][HOME_ID][0]["time"] == base + 890

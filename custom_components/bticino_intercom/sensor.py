@@ -240,10 +240,11 @@ class BticinoBridgeUptimeSensor(BticinoSensor):
             return
         if uptime == self._uptime:
             return  # The same reading as before, only older
+        rebooted = self._uptime is not None and uptime < self._uptime
         self._uptime = uptime
         boot_time = utcnow() - timedelta(seconds=uptime)
         shown = self._attr_native_value
-        if shown is None or abs(boot_time - shown) > BOOT_TIME_TOLERANCE:
+        if shown is None or rebooted or abs(boot_time - shown) > BOOT_TIME_TOLERANCE:
             self._attr_native_value = boot_time
 
 
