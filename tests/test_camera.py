@@ -449,7 +449,7 @@ class TestFilterVideoCodecs:
     )
 
     @staticmethod
-    def _filter(sdp: str, **kwargs: str) -> str:
+    def _filter(sdp: str, **kwargs: frozenset[str]) -> str:
         from custom_components.bticino_intercom.camera import BticinoWebRTCCamera
 
         return BticinoWebRTCCamera._filter_video_codecs(sdp, **kwargs)
